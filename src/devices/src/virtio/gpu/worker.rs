@@ -45,6 +45,50 @@ pub struct Worker {
     display_backend: DisplayBackend<'static>,
 }
 
+/// Clones a queue eventfd so we have our own file description, set to blocking mode.
+fn blocking_eventfd(event: &EventFd) -> EventFd {
+    let evt = event.try_clone().unwrap();
+    // SAFETY: evt is valid for the duration of the fcntl calls.
+    let fd = unsafe { BorrowedFd::borrow_raw(evt.as_raw_fd()) };
+    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
+    fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
+    evt
+}
+
+/// Completes every cursor command without acting on it, on its own thread.
+/// There is no cursor plane in the display backend API (the host shows its own
+/// pointer), but the guest driver blocks its atomic commits once the cursor
+/// queue is full, so the queue has to keep moving.
+pub fn spawn_cursor_drain(
+    cursor_q: DeviceQueue,
+    mem: GuestMemoryMmap,
+    interrupt: InterruptTransport,
+) {
+    let evt = blocking_eventfd(&cursor_q.event);
+    let mut queue = cursor_q.queue;
+    thread::Builder::new()
+        .name("gpu cursor".into())
+        .spawn(move || loop {
+            if let Err(e) = evt.read() {
+                error!("Failed to read cursor_evt: {e:?}");
+                continue;
+            }
+            let mut used_any = false;
+            while let Some(head) = queue.pop(&mem) {
+                if let Err(e) = queue.add_used(&mem, head.index, 0) {
+                    error!("failed to add used elements to the cursor queue: {e:?}");
+                }
+                used_any = true;
+            }
+            if used_any {
+                if let Err(e) = interrupt.try_signal_used_queue() {
+                    error!("Error signaling cursor queue: {e:?}");
+                }
+            }
+        })
+        .unwrap();
+}
+
 impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -59,16 +103,8 @@ impl Worker {
         displays: Box<[DisplayInfo]>,
         display_backend: DisplayBackend<'static>,
     ) -> Self {
-        // Clone the eventfd so we have our own file description, then set it to blocking mode.
-        let control_evt = control_q.event.try_clone().unwrap();
-        // SAFETY: control_evt is valid for the duration of the fcntl calls.
-        let fd = unsafe { BorrowedFd::borrow_raw(control_evt.as_raw_fd()) };
-        let flags =
-            OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
-        fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
-
         Self {
-            control_evt,
+            control_evt: blocking_eventfd(&control_q.event),
             control_queue: Arc::new(Mutex::new(control_q.queue)),
             mem,
             interrupt,
@@ -335,8 +371,24 @@ impl Worker {
                     mem,
                 )
             }
-            GpuCommand::SetScanoutBlob(_info) => {
-                panic!("virtio_gpu: GpuCommand::SetScanoutBlob unimplemented");
+            GpuCommand::SetScanoutBlob(info) => {
+                let rect = Rect {
+                    x: info.r.x,
+                    y: info.r.y,
+                    width: info.r.width,
+                    height: info.r.height,
+                };
+                // Only single-plane RGB formats can be scanned out.
+                virtio_gpu.set_scanout_blob(
+                    info.scanout_id,
+                    info.resource_id,
+                    info.width,
+                    info.height,
+                    info.format,
+                    info.strides[0],
+                    info.offsets[0],
+                    rect,
+                )
             }
             GpuCommand::ResourceMapBlob(info) => {
                 let resource_id = info.resource_id;
