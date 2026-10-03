@@ -311,14 +311,22 @@ impl VirtioGpu {
     ) -> Option<Rutabaga> {
         // virglrenderer only runs Venus behind its render server (built in thread
         // mode on macOS), and libkrun never polls the renderer, so fences must be
-        // signaled from virglrenderer's own threads.
+        // signaled from virglrenderer's own threads: ASYNC_FENCE_CB calls back
+        // from a per-context sync thread, which virglrenderer only creates
+        // (together with the render server's fence pipe) under THREAD_SYNC.
+        // Without THREAD_SYNC every context fence would wait for a
+        // virgl_renderer_poll() that never comes.
         #[cfg(target_os = "macos")]
         let virgl_flags = {
+            const VIRGLRENDERER_THREAD_SYNC: u32 = 1 << 1;
             const VIRGLRENDERER_VENUS: u32 = 1 << 6;
             const VIRGLRENDERER_USE_ASYNC_FENCE_CB: u32 = 1 << 8;
             const VIRGLRENDERER_RENDER_SERVER: u32 = 1 << 9;
             if virgl_flags & VIRGLRENDERER_VENUS != 0 {
-                virgl_flags | VIRGLRENDERER_RENDER_SERVER | VIRGLRENDERER_USE_ASYNC_FENCE_CB
+                virgl_flags
+                    | VIRGLRENDERER_RENDER_SERVER
+                    | VIRGLRENDERER_THREAD_SYNC
+                    | VIRGLRENDERER_USE_ASYNC_FENCE_CB
             } else {
                 virgl_flags
             }

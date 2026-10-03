@@ -450,6 +450,7 @@ impl Worker {
                     let mut ctx_id = 0;
                     let mut flags = 0;
                     let mut ring_idx = 0;
+                    let mut fence_created = false;
                     if let Some(_cmd) = gpu_cmd {
                         let ctrl_hdr = ctrl_hdr.unwrap();
                         if ctrl_hdr.flags & VIRTIO_GPU_FLAG_FENCE != 0 {
@@ -465,7 +466,10 @@ impl Worker {
                                 ring_idx,
                             };
                             gpu_response = match virtio_gpu.create_fence(fence) {
-                                Ok(_) => gpu_response,
+                                Ok(_) => {
+                                    fence_created = true;
+                                    gpu_response
+                                }
                                 Err(fence_resp) => {
                                     warn!("create_fence {fence_id} -> {fence_resp:?}");
                                     fence_resp
@@ -481,7 +485,10 @@ impl Worker {
                         Err(e) => debug!("ctrl queue response encode error: {e:?}"),
                     }
 
-                    if flags & VIRTIO_GPU_FLAG_FENCE != 0 {
+                    // A fence the renderer refused will never signal: answer now
+                    // (still flagged, so the guest retires its fence) instead of
+                    // parking the descriptor forever and wedging the queue.
+                    if fence_created {
                         let ring = match flags & VIRTIO_GPU_FLAG_INFO_RING_IDX {
                             0 => VirtioGpuRing::Global,
                             _ => VirtioGpuRing::ContextSpecific { ctx_id, ring_idx },
