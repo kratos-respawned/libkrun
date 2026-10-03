@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::io::IoSliceMut;
-#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -20,7 +19,7 @@ use krun_display::{
 };
 use libc::c_void;
 #[cfg(target_os = "macos")]
-use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_APPLE;
+use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_SHM;
 #[cfg(all(feature = "virgl_resource_map2", target_os = "linux"))]
 use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_DMABUF;
 #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
@@ -110,6 +109,16 @@ impl AssociatedScanouts {
     }
 }
 
+/// Host view of a blob that virglrenderer exported as a shared-memory fd: the
+/// fd mapped into the VMM, which is what the hypervisor maps into the guest and
+/// what a blob scanout is read from.
+#[cfg(target_os = "macos")]
+#[derive(Copy, Clone)]
+struct HostMapping {
+    addr: u64,
+    len: u64,
+}
+
 #[derive(Copy, Clone)]
 struct VirtioGpuResource {
     id: u32,
@@ -120,6 +129,8 @@ struct VirtioGpuResource {
     size: u64, // only for blob resources
     shmem_offset: Option<u64>,
     rutabaga_external_mapping: bool,
+    #[cfg(target_os = "macos")]
+    host_mapping: Option<HostMapping>,
 }
 
 impl VirtioGpuResource {
@@ -141,8 +152,16 @@ impl VirtioGpuResource {
             format,
             shmem_offset: None,
             rutabaga_external_mapping: false,
+            #[cfg(target_os = "macos")]
+            host_mapping: None,
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn host_page_size() -> u64 {
+    // SAFETY: sysconf has no memory-safety preconditions.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
 pub struct VirtioGpuScanout {
@@ -228,6 +247,20 @@ impl VirtioGpu {
         render_server_fd: Option<RawFd>,
         export_table: Option<ExportTable>,
     ) -> Option<Rutabaga> {
+        // virglrenderer only runs Venus behind its render server (built in thread
+        // mode on macOS), and libkrun never polls the renderer, so fences must be
+        // signaled from virglrenderer's own threads.
+        #[cfg(target_os = "macos")]
+        let virgl_flags = {
+            const VIRGLRENDERER_VENUS: u32 = 1 << 6;
+            const VIRGLRENDERER_USE_ASYNC_FENCE_CB: u32 = 1 << 8;
+            const VIRGLRENDERER_RENDER_SERVER: u32 = 1 << 9;
+            if virgl_flags & VIRGLRENDERER_VENUS != 0 {
+                virgl_flags | VIRGLRENDERER_RENDER_SERVER | VIRGLRENDERER_USE_ASYNC_FENCE_CB
+            } else {
+                virgl_flags
+            }
+        };
         let xdg_runtime_dir = match env::var("XDG_RUNTIME_DIR") {
             Ok(dir) => dir,
             Err(_) => "/run/user/1000".to_string(),
@@ -438,6 +471,19 @@ impl VirtioGpu {
 
         if resource.rutabaga_external_mapping {
             self.rutabaga.unmap(resource_id)?;
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(mapping) = resource.host_mapping {
+            if resource.shmem_offset.is_some() {
+                // The hypervisor still maps these pages into the guest; leak them
+                // rather than leave the guest mapping pointing at freed memory.
+                warn!("resource {resource_id} unreferenced while still mapped into the guest");
+            } else {
+                // SAFETY: the range was mapped by blob_host_mapping and nothing else
+                // refers to it any more.
+                unsafe { libc::munmap(mapping.addr as *mut c_void, mapping.len as usize) };
+            }
         }
 
         self.rutabaga.unref_resource(resource_id)?;
@@ -918,6 +964,104 @@ impl VirtioGpu {
             map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
         })
     }
+
+    /// Maps the shared memory behind a blob into the VMM, once per resource.
+    ///
+    /// virglrenderer hands out host-visible and exportable Venus memory (and its
+    /// own shm blobs, e.g. the Venus rings) as a POSIX shm fd. The mapping spans
+    /// whole host pages; if the fd is shorter than that, the tail stays
+    /// anonymous zero pages rather than faulting.
+    #[cfg(target_os = "macos")]
+    fn blob_host_mapping(
+        &mut self,
+        resource_id: u32,
+    ) -> std::result::Result<HostMapping, GpuResponse> {
+        let resource = self
+            .resources
+            .get_mut(&resource_id)
+            .ok_or(ErrInvalidResourceId)?;
+        if let Some(mapping) = resource.host_mapping {
+            return Ok(mapping);
+        }
+
+        let export = self.rutabaga.export_blob(resource_id).map_err(|e| {
+            debug!("resource {resource_id} cannot be exported: {e}");
+            ErrUnspec
+        })?;
+        if export.handle_type != RUTABAGA_MEM_HANDLE_TYPE_SHM {
+            error!(
+                "resource {resource_id}: unsupported blob handle type {:#x}",
+                export.handle_type
+            );
+            return Err(ErrUnspec);
+        }
+        let fd = export.os_handle.as_raw_fd();
+
+        let page_size = host_page_size();
+        let len = resource.size.div_ceil(page_size) * page_size;
+        if len == 0 {
+            return Err(ErrUnspec);
+        }
+        // SAFETY: an all-zero stat is a valid out-parameter for fstat.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fd is a valid descriptor owned by `export`.
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            error!("resource {resource_id}: fstat on the blob fd failed");
+            return Err(ErrUnspec);
+        }
+        let file_len = (stat.st_size.max(0) as u64).min(len) / page_size * page_size;
+        if file_len == 0 {
+            error!("resource {resource_id}: blob fd is empty");
+            return Err(ErrUnspec);
+        }
+        if file_len < len {
+            warn!(
+                "resource {resource_id}: blob fd holds {file_len} bytes, resource is {}",
+                resource.size
+            );
+        }
+
+        // SAFETY: a fresh anonymous mapping; no existing memory is touched.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            error!("resource {resource_id}: cannot reserve {len} bytes");
+            return Err(ErrUnspec);
+        }
+        // SAFETY: replaces the start of the reservation made just above.
+        let ret = unsafe {
+            libc::mmap(
+                addr,
+                file_len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                0,
+            )
+        };
+        if ret == libc::MAP_FAILED {
+            error!("resource {resource_id}: cannot map the blob fd");
+            // SAFETY: the reservation made above, unused.
+            unsafe { libc::munmap(addr, len as usize) };
+            return Err(ErrUnspec);
+        }
+
+        let mapping = HostMapping {
+            addr: addr as u64,
+            len,
+        };
+        resource.host_mapping = Some(mapping);
+        Ok(mapping)
+    }
+
     #[cfg(target_os = "macos")]
     pub fn resource_map_blob(
         &mut self,
@@ -925,44 +1069,47 @@ impl VirtioGpu {
         shm_region: &VirtioShmRegion,
         offset: u64,
     ) -> VirtioGpuResult {
+        let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
+        let mapping = self.blob_host_mapping(resource_id)?;
         let resource = self
             .resources
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
 
-        let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
-        let map_ptr = self.rutabaga.map_ptr(resource_id).map_err(|_| ErrUnspec)?;
+        let guest_addr = checked_blob_map_addr(
+            shm_region.guest_addr,
+            offset,
+            resource.size,
+            shm_region.size as u64,
+        )
+        .ok_or(ErrUnspec)?;
+        // hv_vm_map works in host pages. Rounding up here would map over the
+        // guest's next blob, so a guest that ignores VIRTIO_GPU_F_BLOB_ALIGNMENT
+        // gets an error instead.
+        let page_size = host_page_size();
+        if guest_addr % page_size != 0 || resource.size % page_size != 0 {
+            error!(
+                "resource {resource_id}: blob at {guest_addr:#x} size {:#x} is not aligned to \
+                 the {page_size:#x} host page (guest ignores VIRTIO_GPU_F_BLOB_ALIGNMENT)",
+                resource.size
+            );
+            return Err(ErrUnspec);
+        }
+        debug!(
+            "mapping: host_addr={:x}, guest_addr={:x}, size={}",
+            mapping.addr, guest_addr, resource.size
+        );
 
-        if let Ok(export) = self.rutabaga.export_blob(resource_id) {
-            if export.handle_type == RUTABAGA_MEM_HANDLE_TYPE_APPLE {
-                let guest_addr = checked_blob_map_addr(
-                    shm_region.guest_addr,
-                    offset,
-                    resource.size,
-                    shm_region.size as u64,
-                )
-                .ok_or(ErrUnspec)?;
-                debug!(
-                    "mapping: map_ptr={:x}, guest_addr={:x}, size={}",
-                    map_ptr, guest_addr, resource.size
-                );
-
-                let (reply_sender, reply_receiver) = unbounded();
-                self.map_sender
-                    .send(WorkerMessage::GpuAddMapping(
-                        reply_sender,
-                        map_ptr,
-                        guest_addr,
-                        resource.size,
-                    ))
-                    .unwrap();
-                if !reply_receiver.recv().unwrap() {
-                    return Err(ErrUnspec);
-                }
-            } else {
-                return Err(ErrUnspec);
-            }
-        } else {
+        let (reply_sender, reply_receiver) = unbounded();
+        self.map_sender
+            .send(WorkerMessage::GpuAddMapping(
+                reply_sender,
+                mapping.addr,
+                guest_addr,
+                resource.size,
+            ))
+            .unwrap();
+        if !reply_receiver.recv().unwrap() {
             return Err(ErrUnspec);
         }
 
