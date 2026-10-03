@@ -734,6 +734,42 @@ int32_t krun_display_set_dpi(uint32_t ctx_id, uint32_t display_id, uint32_t dpi)
 int32_t krun_display_set_physical_size(uint32_t ctx_id, uint32_t display_id, uint16_t width_mm, uint16_t height_mm);
 
 /**
+ * Change the size of a display, also while the VM runs.
+ *
+ * Sets the display to "width" x "height" pixels and regenerates its EDID: the preferred
+ * detailed timing becomes the new size at the configured refresh rate, with "width_mm" x
+ * "height_mm" as the physical size (replacing a size set with krun_display_set_dpi() or
+ * krun_display_set_physical_size()). To keep the guest's UI scale while resizing, scale the
+ * physical size with the pixel size.
+ *
+ * Before krun_start_enter() this changes the configuration. Afterwards it may be called from
+ * any thread: the request is queued for the virtio-gpu device, which applies it and notifies
+ * the guest driver (VIRTIO_GPU_EVENT_DISPLAY + configuration change interrupt; Linux then
+ * re-reads the display info and EDID and sends a DRM hotplug event). Requests queued before
+ * the device handles them are applied in order with a single notification, so the guest only
+ * sees the last size of a burst. Requesting the current size and physical size again is a
+ * no-op for the guest. The guest switches its mode on its own; until then it keeps scanning
+ * out at the old size.
+ *
+ * Arguments:
+ *  "ctx_id"      - the configuration context ID.
+ *  "display_id"  - the ID of the display (range: 0 to KRUN_MAX_DISPLAYS - 1)
+ *  "width"       - new width in pixels, 1..4095 (EDID detailed timing limit)
+ *  "height"      - new height in pixels, 1..4095
+ *  "width_mm"    - physical width in millimeters, 0..4095 (0: unknown)
+ *  "height_mm"   - physical height in millimeters, 0..4095 (0: unknown)
+ *
+ * Returns:
+ *  Zero if the change was applied (before start) or queued (running VM), or a negative error number:
+ *  -ENODEV  no such context, or the context has no virtio-gpu (krun_set_gpu_options*())
+ *  -EINVAL  no such display, a size out of range, or the display has a fixed EDID
+ *           (krun_display_set_edid())
+ *  -ENOTSUP libkrun was built without GPU support
+ */
+int32_t krun_display_resize(uint32_t ctx_id, uint32_t display_id, uint32_t width, uint32_t height,
+                            uint16_t width_mm, uint16_t height_mm);
+
+/**
  * Configure refresh rate for a display
  *
  *

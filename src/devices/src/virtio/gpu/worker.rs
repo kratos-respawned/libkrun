@@ -22,7 +22,7 @@ use super::protocol::{
     virtio_gpu_ctrl_hdr, virtio_gpu_mem_entry, GpuCommand, GpuResponse, VirtioGpuResult,
 };
 use super::virtio_gpu::VirtioGpu;
-use crate::virtio::display::DisplayInfo;
+use crate::virtio::display::{DisplayControl, DisplayInfo};
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::protocol::{VIRTIO_GPU_FLAG_FENCE, VIRTIO_GPU_FLAG_INFO_RING_IDX};
 use crate::virtio::gpu::virtio_gpu::VirtioGpuRing;
@@ -43,6 +43,7 @@ pub struct Worker {
     export_table: Option<ExportTable>,
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackend<'static>,
+    display_control: Arc<DisplayControl>,
 }
 
 /// Clones a queue eventfd so we have our own file description, set to blocking mode.
@@ -102,6 +103,7 @@ impl Worker {
         export_table: Option<ExportTable>,
         displays: Box<[DisplayInfo]>,
         display_backend: DisplayBackend<'static>,
+        display_control: Arc<DisplayControl>,
     ) -> Self {
         Self {
             control_evt: blocking_eventfd(&control_q.event),
@@ -116,6 +118,7 @@ impl Worker {
             export_table,
             displays,
             display_backend,
+            display_control,
         }
     }
 
@@ -140,10 +143,20 @@ impl Worker {
             self.display_backend,
         );
 
+        // Resizes requested before the driver started: nothing to signal, it
+        // has not asked for the display configuration yet.
+        self.apply_display_resizes(&mut virtio_gpu);
+
         loop {
             if let Err(e) = self.control_evt.read() {
                 error!("Failed to read control_evt: {e:?}");
                 continue;
+            }
+            if self.apply_display_resizes(&mut virtio_gpu) {
+                self.display_control.raise_display_event();
+                if let Err(e) = self.interrupt.try_signal_config_change() {
+                    error!("Error signaling display change: {e:?}");
+                }
             }
             if self.process_queue(&mut virtio_gpu, &self.control_queue.clone()) {
                 if let Err(e) = self.interrupt.try_signal_used_queue() {
@@ -151,6 +164,19 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Applies every queued display resize (a live window resize queues many);
+    /// returns whether the guest-visible configuration changed.
+    fn apply_display_resizes(&self, virtio_gpu: &mut VirtioGpu) -> bool {
+        let mut changed = false;
+        for resize in self.display_control.requests().try_iter() {
+            match virtio_gpu.resize_display(&resize) {
+                Ok(c) => changed |= c,
+                Err(e) => error!("display resize {resize:?} failed: {e:?}"),
+            }
+        }
+        changed
     }
 
     fn process_gpu_command(

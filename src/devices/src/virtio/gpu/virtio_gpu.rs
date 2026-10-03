@@ -42,7 +42,7 @@ use utils::worker_message::WorkerMessage;
 use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
 
 use super::{GpuError, Result};
-use crate::virtio::display::DisplayInfo;
+use crate::virtio::display::{DisplayInfo, DisplayResize, DisplayResizeError};
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::protocol::VIRTIO_GPU_FLAG_INFO_RING_IDX;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
@@ -851,6 +851,26 @@ impl VirtioGpu {
             .ok_or(ErrInvalidScanoutId)?;
 
         Ok(OkEdid(display.edid_bytes()))
+    }
+
+    /// Changes a display's size and EDID. The scanout keeps its resource until
+    /// the driver sets one of the new size, which reconfigures the backend.
+    pub fn resize_display(
+        &mut self,
+        resize: &DisplayResize,
+    ) -> std::result::Result<bool, DisplayResizeError> {
+        let display = self
+            .displays
+            .get_mut(resize.display_id as usize)
+            .ok_or(DisplayResizeError::InvalidDisplay)?;
+        let changed = display.resize(resize)?;
+        if changed {
+            info!(
+                "display {}: {}x{} px, {}x{} mm",
+                resize.display_id, resize.width, resize.height, resize.width_mm, resize.height_mm
+            );
+        }
+        Ok(changed)
     }
 
     /// Copies data to host resource from the attached iovecs. Can also be used to flush caches.

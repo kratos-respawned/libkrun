@@ -67,9 +67,13 @@ use vmm::vmm_config::vsock::VsockDeviceConfig;
 use aws_nitro::enclave::NitroEnclave;
 
 #[cfg(feature = "gpu")]
-use devices::virtio::display::{DisplayInfoEdid, PhysicalSize, MAX_DISPLAYS};
+use devices::virtio::display::{
+    DisplayControl, DisplayInfoEdid, DisplayResize, DisplayResizeError, PhysicalSize, MAX_DISPLAYS,
+};
 #[cfg(feature = "input")]
 use krun_input::{InputConfigBackend, InputEventProviderBackend};
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
 // Value returned on success. We use libc's errors otherwise.
 const KRUN_SUCCESS: i32 = 0;
@@ -1870,6 +1874,93 @@ pub extern "C" fn krun_display_set_dpi(_ctx_id: u32, _display_id: u32, _dpi: u32
     -libc::ENOTSUP
 }
 
+/// Display controls of started VMs (krun_start_enter consumed their ContextConfig).
+#[cfg(feature = "gpu")]
+static DISPLAY_CONTROLS: Lazy<Mutex<HashMap<u32, Arc<DisplayControl>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// A started context's entry in DISPLAY_CONTROLS, removed when krun_start_enter returns.
+#[cfg(feature = "gpu")]
+struct DisplayControlRegistration(u32);
+
+#[cfg(feature = "gpu")]
+impl DisplayControlRegistration {
+    fn new(ctx_id: u32, ctx_cfg: &mut ContextConfig) -> Self {
+        if ctx_cfg.gpu_virgl_flags.is_some() {
+            let control = Arc::new(DisplayControl::new(&ctx_cfg.vmr.displays));
+            DISPLAY_CONTROLS
+                .lock()
+                .unwrap()
+                .insert(ctx_id, control.clone());
+            ctx_cfg.vmr.display_control = Some(control);
+        }
+        Self(ctx_id)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl Drop for DisplayControlRegistration {
+    fn drop(&mut self) {
+        DISPLAY_CONTROLS.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[no_mangle]
+pub extern "C" fn krun_display_resize(
+    ctx_id: u32,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    width_mm: u16,
+    height_mm: u16,
+) -> i32 {
+    let resize = DisplayResize {
+        display_id,
+        width,
+        height,
+        width_mm,
+        height_mm,
+    };
+    // Lock order: CTX_MAP, then DISPLAY_CONTROLS (as in krun_start_enter).
+    let mut ctx_map = CTX_MAP.lock().unwrap();
+    let result = if let Some(cfg) = ctx_map.get_mut(&ctx_id) {
+        // Not started yet: change the configuration.
+        if cfg.gpu_virgl_flags.is_none() {
+            return -libc::ENODEV;
+        }
+        match cfg.vmr.displays.get_mut(display_id as usize) {
+            Some(display) => display.resize(&resize).map(|_| ()),
+            None => Err(DisplayResizeError::InvalidDisplay),
+        }
+    } else {
+        match DISPLAY_CONTROLS.lock().unwrap().get(&ctx_id) {
+            Some(control) => control.request_resize(resize),
+            None => return -libc::ENODEV,
+        }
+    };
+    match result {
+        Ok(()) => KRUN_SUCCESS,
+        Err(e) => {
+            debug!("krun_display_resize({ctx_id}, {resize:?}): {e:?}");
+            -libc::EINVAL
+        }
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+#[no_mangle]
+pub extern "C" fn krun_display_resize(
+    _ctx_id: u32,
+    _display_id: u32,
+    _width: u32,
+    _height: u32,
+    _width_mm: u16,
+    _height_mm: u16,
+) -> i32 {
+    -libc::ENOTSUP
+}
+
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
 pub unsafe extern "C" fn krun_set_snd_device(ctx_id: u32, enable: bool) -> i32 {
@@ -2935,10 +3026,16 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         }
     };
 
-    let mut ctx_cfg = match CTX_MAP.lock().unwrap().remove(&ctx_id) {
+    let mut ctx_map = CTX_MAP.lock().unwrap();
+    let mut ctx_cfg = match ctx_map.remove(&ctx_id) {
         Some(ctx_cfg) => ctx_cfg,
         None => return -libc::ENOENT,
     };
+    // Registered while CTX_MAP is still locked, so krun_display_resize always
+    // finds the context in one of the two maps.
+    #[cfg(feature = "gpu")]
+    let _display_control = DisplayControlRegistration::new(ctx_id, &mut ctx_cfg);
+    drop(ctx_map);
 
     if ctx_cfg.vmr.external_kernel.is_none()
         && ctx_cfg.vmr.kernel_bundle.is_none()

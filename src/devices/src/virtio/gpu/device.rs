@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::os::fd::RawFd;
+use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
@@ -13,7 +14,7 @@ use super::defs;
 use super::defs::uapi;
 use super::defs::uapi::virtio_gpu_config;
 use super::worker::{spawn_cursor_drain, Worker};
-use crate::virtio::display::DisplayInfo;
+use crate::virtio::display::{DisplayControl, DisplayInfo};
 use crate::virtio::InterruptTransport;
 use krun_display::DisplayBackend;
 #[cfg(target_os = "macos")]
@@ -44,6 +45,7 @@ pub struct Gpu {
     export_table: Option<ExportTable>,
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackend<'static>,
+    display_control: Arc<DisplayControl>,
     blob_alignment: u32,
 }
 
@@ -53,6 +55,7 @@ impl Gpu {
         render_server_fd: Option<RawFd>,
         displays: Box<[DisplayInfo]>,
         display_backend: DisplayBackend<'static>,
+        display_control: Arc<DisplayControl>,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
     ) -> super::Result<Gpu> {
         Ok(Gpu {
@@ -67,6 +70,7 @@ impl Gpu {
             export_table: None,
             displays,
             display_backend,
+            display_control,
             // Blobs are mapped into the guest in host pages, which can be
             // larger than the guest's (16 KiB on Apple silicon).
             blob_alignment: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32,
@@ -169,7 +173,12 @@ impl VirtioDevice for Gpu {
 
     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
         let config = virtio_gpu_config {
-            events_read: 0,
+            // Only an actual read of events_read counts as the driver seeing them.
+            events_read: if offset < 4 {
+                self.display_control.read_events()
+            } else {
+                0
+            },
             events_clear: 0,
             num_scanouts: self.displays.len() as u32,
             num_capsets: 5,
@@ -190,6 +199,11 @@ impl VirtioDevice for Gpu {
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
+        // events_clear is the only writable field.
+        if let (4, Ok(clear)) = (offset, <[u8; 4]>::try_from(data)) {
+            self.display_control.clear_events(u32::from_le_bytes(clear));
+            return;
+        }
         warn!(
             "gpu: guest driver attempted to write device config (offset={:x}, len={:x})",
             offset,
@@ -217,6 +231,10 @@ impl VirtioDevice for Gpu {
         };
 
         spawn_cursor_drain(cursor_q, mem.clone(), interrupt.clone());
+        match control_q.event.try_clone() {
+            Ok(waker) => self.display_control.set_waker(waker),
+            Err(e) => error!("virtio_gpu: no display resize wakeups: {e:?}"),
+        }
         let worker = Worker::new(
             control_q,
             mem.clone(),
@@ -229,6 +247,7 @@ impl VirtioDevice for Gpu {
             self.export_table.take(),
             self.displays.clone(),
             self.display_backend,
+            self.display_control.clone(),
         );
         worker.run();
 
@@ -259,6 +278,7 @@ mod tests {
             0,
             Box::new([]),
             NoopDisplayBackend::into_display_backend(None),
+            Arc::new(DisplayControl::new(&[])),
             #[cfg(target_os = "macos")]
             crossbeam_channel::unbounded().0,
         )

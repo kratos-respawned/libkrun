@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::BufReader;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
 #[cfg(feature = "tee")]
 use serde::{Deserialize, Serialize};
@@ -31,7 +33,7 @@ use crate::vstate::VcpuConfig;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::FreePageReportingMode;
 #[cfg(feature = "gpu")]
-use devices::virtio::display::DisplayInfo;
+use devices::virtio::display::{DisplayControl, DisplayInfo};
 #[cfg(feature = "tee")]
 use kbs_types::Tee;
 #[cfg(feature = "gpu")]
@@ -168,6 +170,9 @@ pub struct VmResources {
     pub display_backend: Option<DisplayBackend<'static>>,
     #[cfg(feature = "gpu")]
     pub displays: Vec<DisplayInfo>,
+    /// Runtime display changes (krun_display_resize), shared with the GPU device.
+    #[cfg(feature = "gpu")]
+    pub display_control: Option<Arc<DisplayControl>>,
     #[cfg(feature = "input")]
     pub input_backends: Vec<(
         krun_input::InputConfigBackend<'static>,
@@ -440,6 +445,8 @@ mod tests {
             display_backend: None,
             #[cfg(feature = "gpu")]
             displays: Vec::new(),
+            #[cfg(feature = "gpu")]
+            display_control: None,
             #[cfg(feature = "input")]
             input_backends: Vec::new(),
             #[cfg(feature = "snd")]
