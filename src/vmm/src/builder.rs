@@ -926,6 +926,11 @@ pub fn build_microvm(
             Arc::new(Mutex::new(gic))
         };
 
+        let vm_pause = vm_resources.vm_pause.clone().unwrap_or_else(|| {
+            Arc::new(crate::VmPause::new(
+                vm_resources.vm_config().vcpu_count.unwrap() as usize,
+            ))
+        });
         vcpus = create_vcpus_aarch64(
             &vm,
             &vcpu_config,
@@ -934,6 +939,7 @@ pub fn build_microvm(
             &exit_evt,
             vcpu_list.clone(),
             vm_resources.nested_enabled,
+            vm_pause,
         )
         .map_err(StartMicrovmError::Internal)?;
 
@@ -1869,6 +1875,7 @@ fn create_vcpus_aarch64(
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn create_vcpus_aarch64(
     _vm: &Vm,
     vcpu_config: &VcpuConfig,
@@ -1877,6 +1884,7 @@ fn create_vcpus_aarch64(
     exit_evt: &EventFd,
     vcpu_list: Arc<VcpuList>,
     nested_enabled: bool,
+    vm_pause: Arc<crate::VmPause>,
 ) -> super::Result<Vec<Vcpu>> {
     let mut vcpus = Vec::with_capacity(vcpu_config.vcpu_count as usize);
     let mut boot_senders: HashMap<u64, Sender<u64>> = HashMap::new();
@@ -1897,6 +1905,7 @@ fn create_vcpus_aarch64(
             exit_evt.try_clone().map_err(Error::EventFd)?,
             vcpu_list.clone(),
             nested_enabled,
+            vm_pause.clone(),
         )
         .map_err(Error::Vcpu)?;
 

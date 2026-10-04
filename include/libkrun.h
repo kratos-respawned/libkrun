@@ -885,6 +885,40 @@ int32_t krun_snd_set_volume(uint32_t ctx_id, float gain, bool mute);
 int32_t krun_snd_set_buffer_ms(uint32_t ctx_id, uint32_t ms);
 
 /**
+ * Pause a running VM (macOS): every vCPU leaves the guest and its thread waits, so the VM
+ * runs no guest code and its vCPUs use no CPU; guest memory and all device and host GPU state
+ * stay as they are (in memory, in this process: nothing is saved). The virtio-snd output and
+ * input stop (no sound, no underruns: the guest streams do not advance). Devices that receive
+ * host data (network, console) keep filling the guest's buffers until they are full.
+ * Returns once no vCPU is in the guest (at most about a second). Pausing a paused VM does
+ * nothing.
+ *
+ * The paused interval is hidden from the guest: krun_resume() adds it to the vCPUs' virtual
+ * counter offset, so the guest's monotonic clock, timers and watchdogs see no gap. Its wall
+ * clock (CLOCK_REALTIME) is behind by the paused time until its NTP client corrects it.
+ *
+ * Arguments:
+ *  "ctx_id" - the configuration context ID of a VM in krun_start_enter().
+ *
+ * Returns:
+ *  Zero on success, or a negative error number:
+ *  -ENODEV  no such running context
+ *  -ENOTSUP not supported on this platform
+ */
+int32_t krun_pause(uint32_t ctx_id);
+
+/**
+ * Resume a VM paused by krun_pause() (from any thread): audio starts again, then the vCPUs
+ * continue where they stopped. Resuming a running VM does nothing.
+ *
+ * Returns:
+ *  Zero on success, or a negative error number:
+ *  -ENODEV  no such running context
+ *  -ENOTSUP not supported on this platform
+ */
+int32_t krun_resume(uint32_t ctx_id);
+
+/**
  * Configures a map of rlimits to be set in the guest before starting the isolated binary.
  *
  * Arguments:

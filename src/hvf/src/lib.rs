@@ -123,6 +123,7 @@ pub enum Error {
     VcpuSetRegister,
     VcpuSetSystemRegister(u16, u64),
     VcpuSetVtimerMask,
+    VcpuVtimerOffset,
     VmCreate,
 }
 
@@ -159,6 +160,7 @@ impl Display for Error {
                 "Error setting HVF vCPU system register 0x{reg:#x} to 0x{val:#x}"
             ),
             VcpuSetVtimerMask => write!(f, "Error setting HVF vCPU vtimer mask"),
+            VcpuVtimerOffset => write!(f, "Error accessing HVF vCPU vtimer offset"),
             VmCreate => write!(f, "Error creating HVF VM instance"),
         }
     }
@@ -371,6 +373,8 @@ pub struct HvfVcpu<'a> {
     pending_mmio_read: Option<MmioRead>,
     pending_advance_pc: bool,
     vtimer_masked: bool,
+    /// CNTVOFF_EL2: the guest's virtual counter is mach_absolute_time() minus this.
+    vtimer_offset: u64,
     nested_enabled: bool,
 }
 
@@ -410,6 +414,12 @@ impl HvfVcpu<'_> {
 
         let vcpu_exit: &hv_vcpu_exit_t = unsafe { vcpu_exit_ptr.as_mut().unwrap() };
 
+        let mut vtimer_offset: u64 = 0;
+        let ret = unsafe { hv_vcpu_get_vtimer_offset(vcpuid, &mut vtimer_offset) };
+        if ret != HV_SUCCESS {
+            return Err(Error::VcpuVtimerOffset);
+        }
+
         Ok(Self {
             vcpuid,
             vcpu_exit,
@@ -418,8 +428,25 @@ impl HvfVcpu<'_> {
             pending_mmio_read: None,
             pending_advance_pc: false,
             vtimer_masked: false,
+            vtimer_offset,
             nested_enabled,
         })
+    }
+
+    /// The guest's virtual counter offset (CNTVOFF_EL2) in host counter ticks.
+    pub fn vtimer_offset(&self) -> u64 {
+        self.vtimer_offset
+    }
+
+    /// Set the virtual counter offset (on the vCPU's own thread, outside hv_vcpu_run): the
+    /// guest's virtual counter becomes mach_absolute_time() - `offset`.
+    pub fn set_vtimer_offset(&mut self, offset: u64) -> Result<(), Error> {
+        let ret = unsafe { hv_vcpu_set_vtimer_offset(self.vcpuid, offset) };
+        if ret != HV_SUCCESS {
+            return Err(Error::VcpuVtimerOffset);
+        }
+        self.vtimer_offset = offset;
+        Ok(())
     }
 
     pub fn set_initial_state(
@@ -798,7 +825,8 @@ impl HvfVcpu<'_> {
 
                 // Also CNTV_CVAL & CNTV_CVAL_EL0
                 let cval = self.read_sys_reg(hv_sys_reg_t_HV_SYS_REG_CNTV_CVAL_EL0)?;
-                let now = unsafe { mach_absolute_time() };
+                // CNTV_CVAL is in virtual counter ticks.
+                let now = unsafe { mach_absolute_time() }.wrapping_sub(self.vtimer_offset);
                 if now > cval {
                     return Ok(VcpuExit::WaitForEventExpired);
                 }

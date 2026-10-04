@@ -1303,6 +1303,9 @@ struct HostStream {
     seen_generation: u64,
     /// Playback: device the unit was created for (None = the default-output unit).
     output_target: Option<AudioObjectID>,
+    /// The unit is stopped because the VM is paused (SndControl::paused) and starts again on
+    /// resume.
+    suspended: bool,
     /// STEAMAC_SND_TRACE: callback count at the last heartbeat.
     traced_callbacks: u64,
 }
@@ -1339,6 +1342,7 @@ impl HostStream {
             control,
             seen_generation: u64::MAX,
             output_target: None,
+            suspended: false,
             traced_callbacks: 0,
         }
     }
@@ -1401,6 +1405,7 @@ impl HostStream {
     /// Apply changed runtime settings (krun_snd_set_*); with `recheck`, also notice that a
     /// selected output device appeared or went away.
     fn apply_control(&mut self, recheck: bool) {
+        self.follow_pause();
         let generation = self.control.generation();
         let changed = generation != self.seen_generation;
         if self.direction != Direction::Output || !(changed || recheck) {
@@ -1432,6 +1437,25 @@ impl HostStream {
         }
         if changed {
             self.update_latency(); // buffer_ms
+        }
+    }
+
+    /// Stop the unit while the VM is paused and start it again on resume. The render
+    /// callback stops consuming the ring, so the guest's hw_ptr stops (after at most the host
+    /// FIFO) and playback carries on from the same sample without an underrun.
+    fn follow_pause(&mut self) {
+        if self.control.paused() {
+            if self.unit.as_ref().is_some_and(|u| u.started) {
+                self.stop_unit();
+                self.suspended = true;
+                self.trace_state("suspended (VM paused)", None);
+            }
+        } else if self.suspended {
+            self.suspended = false;
+            if let Err(err) = self.start_unit() {
+                log::error!("snd: stream {}: restarting after VM pause: {err}", self.id);
+            }
+            self.trace_state("resumed (VM resumed)", None);
         }
     }
 
@@ -1593,6 +1617,11 @@ impl HostStream {
 
     fn start_unit(&mut self) -> Result<()> {
         match self.unit.as_mut() {
+            // Started by follow_pause() on resume.
+            Some(unit) if unit.initialized && self.control.paused() => {
+                self.suspended = true;
+                Ok(())
+            }
             Some(unit) if unit.initialized => unit.start(),
             _ => Err(Error::UnexpectedAudioBackendError(
                 "stream not prepared".into(),
@@ -1601,6 +1630,7 @@ impl HostStream {
     }
 
     fn stop_unit(&mut self) {
+        self.suspended = false;
         if let Some(unit) = self.unit.as_mut() {
             unit.stop();
         }

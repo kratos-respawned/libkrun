@@ -184,6 +184,9 @@ pub struct VmResources {
     /// Runtime audio settings (krun_snd_set_*), shared with the virtio-snd backend.
     #[cfg(feature = "snd")]
     pub snd_control: Option<Arc<devices::virtio::SndControl>>,
+    /// Pause/resume of the running guest (krun_pause / krun_resume), shared with the vCPUs.
+    #[cfg(target_os = "macos")]
+    pub vm_pause: Option<Arc<crate::VmPause>>,
     /// File to send console output.
     pub console_output: Option<PathBuf>,
     /// SMBIOS OEM Strings
@@ -456,6 +459,8 @@ mod tests {
             snd_device: false,
             #[cfg(feature = "snd")]
             snd_control: None,
+            #[cfg(target_os = "macos")]
+            vm_pause: None,
             console_output: None,
             smbios_oem_strings: None,
             nested_enabled: false,

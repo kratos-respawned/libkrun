@@ -2097,6 +2097,88 @@ pub extern "C" fn krun_snd_set_buffer_ms(ctx_id: u32, ms: u32) -> i32 {
     }
 }
 
+/// Pause controls of started VMs (krun_pause / krun_resume).
+#[cfg(target_os = "macos")]
+static VM_PAUSES: Lazy<Mutex<HashMap<u32, std::sync::Arc<vmm::VmPause>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// A started context's entry in VM_PAUSES, removed when krun_start_enter returns.
+#[cfg(target_os = "macos")]
+struct VmPauseRegistration(u32);
+
+#[cfg(target_os = "macos")]
+impl VmPauseRegistration {
+    fn new(ctx_id: u32, ctx_cfg: &mut ContextConfig) -> Self {
+        let vcpus = ctx_cfg.vmr.vm_config().vcpu_count.unwrap_or(1) as usize;
+        let pause = std::sync::Arc::new(vmm::VmPause::new(vcpus));
+        VM_PAUSES.lock().unwrap().insert(ctx_id, pause.clone());
+        ctx_cfg.vmr.vm_pause = Some(pause);
+        Self(ctx_id)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for VmPauseRegistration {
+    fn drop(&mut self) {
+        VM_PAUSES.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Pause (`pause`) or resume a started VM and its audio.
+#[cfg(target_os = "macos")]
+fn set_vm_paused(ctx_id: u32, pause: bool) -> i32 {
+    let Some(vm_pause) = VM_PAUSES.lock().unwrap().get(&ctx_id).cloned() else {
+        return -libc::ENODEV;
+    };
+    #[cfg(feature = "snd")]
+    let snd = SND_CONTROLS.lock().unwrap().get(&ctx_id).cloned();
+    if pause {
+        // vCPUs first: the guest queues no audio once it is stopped, and what it queued last
+        // stays in the host ring until the audio units start again.
+        if vm_pause.pause() {
+            #[cfg(feature = "snd")]
+            if let Some(snd) = snd {
+                snd.set_paused(true);
+            }
+            info!("VM paused");
+        }
+    } else if vm_pause.is_paused() {
+        #[cfg(feature = "snd")]
+        if let Some(snd) = snd {
+            snd.set_paused(false);
+        }
+        vm_pause.resume();
+        info!("VM resumed");
+    }
+    KRUN_SUCCESS
+}
+
+#[no_mangle]
+pub extern "C" fn krun_pause(ctx_id: u32) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        set_vm_paused(ctx_id, true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctx_id;
+        -libc::ENOTSUP
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn krun_resume(ctx_id: u32) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        set_vm_paused(ctx_id, false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctx_id;
+        -libc::ENOTSUP
+    }
+}
+
 #[allow(unused_assignments)]
 #[no_mangle]
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -3159,6 +3241,8 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
     let _display_control = DisplayControlRegistration::new(ctx_id, &mut ctx_cfg);
     #[cfg(feature = "snd")]
     let _snd_control = SndControlRegistration::new(ctx_id, &mut ctx_cfg);
+    #[cfg(target_os = "macos")]
+    let _vm_pause = VmPauseRegistration::new(ctx_id, &mut ctx_cfg);
     drop(ctx_map);
 
     if ctx_cfg.vmr.external_kernel.is_none()

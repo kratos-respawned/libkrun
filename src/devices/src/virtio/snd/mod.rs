@@ -29,6 +29,8 @@ pub struct SndControl {
     gain: AtomicU32,
     mute: AtomicBool,
     buffer_ms: AtomicU32,
+    /// The VM is paused (krun_pause): the backend stops its audio units.
+    paused: AtomicBool,
     generation: AtomicU64,
     waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -40,6 +42,7 @@ impl Default for SndControl {
             gain: AtomicU32::new(1.0f32.to_bits()),
             mute: AtomicBool::new(false),
             buffer_ms: AtomicU32::new(SndControl::DEFAULT_BUFFER_MS),
+            paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             waker: Mutex::new(None),
         }
@@ -85,6 +88,18 @@ impl SndControl {
 
     pub fn buffer_ms(&self) -> u32 {
         self.buffer_ms.load(Ordering::Relaxed)
+    }
+
+    /// While the VM is paused the backend stops its CoreAudio units: no output (and no
+    /// microphone use), and the guest's streams do not advance, so they carry on without
+    /// underruns on resume.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+        self.changed();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn generation(&self) -> u64 {
