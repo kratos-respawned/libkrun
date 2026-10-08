@@ -2,12 +2,13 @@
 //
 // CoreAudio backend for virtio-snd (macOS).
 //
-// Playback: a default-output AudioUnit (kAudioUnitSubType_DefaultOutput, which follows the
-// system default output device, e.g. when AirPods connect) is fed the guest's PCM in the
-// guest's own format; the unit converts format and rate to the device. Guest data is copied
-// into a lock-free SPSC byte ring by a pump thread as soon as the guest queues it (since Linux
-// 6.7 the driver only queues what the application has written), and the real-time render
-// callback only copies out of the ring. A playback message is completed once the device has
+// Playback: a HAL AudioUnit bound to the selected or current default output device.
+// Speaker layouts are detected at boot. The unit follows default-output and device-list
+// notifications at once and rechecks the layout once a second. The guest's PCM stays in its
+// own format in the lock-free SPSC ring; the callback converts it to interleaved Float32 in
+// physical speaker order, with a precomputed matrix for downmixing missing speakers. Devices
+// wider than the mixer get stereo and the HAL's own channel mapping. A playback message is
+// completed once the device has
 // played up to a host FIFO before its end (fifo_bytes: one device IO buffer plus safety offset,
 // plus the SndControl buffer, at most the guest buffer minus two periods), with the callback's
 // chunks spread over their play time, so the guest's hw_ptr advances smoothly at the device
@@ -26,7 +27,7 @@
 // by more data counts as one underrun and is logged by the pump thread. Device and device
 // rate changes are picked up once a second (FIFO, latency and log line follow).
 //
-// STEAMAC_SND_DUMP=/path.wav writes every byte handed to CoreAudio for the playback stream
+// STEAMAC_SND_DUMP=/path.wav writes guest PCM before speaker mapping for the playback stream
 // while it runs (underrun silence included) to a WAV file (a new file per format change).
 // STEAMAC_SND_TRACE=1 logs PCM commands and a per-second heartbeat of the stream state.
 
@@ -47,6 +48,7 @@ use super::super::{
     virtio_sound::*,
     Direction, Error, Result, SndControl, Stream,
 };
+use super::channel_layout::{self, Mixer, MAX_CHANNELS, MAX_DEVICE_CHANNELS};
 use super::AudioBackend;
 
 #[allow(non_upper_case_globals, non_snake_case, clippy::upper_case_acronyms)]
@@ -128,6 +130,13 @@ mod ffi {
         pub mElement: u32,
     }
 
+    pub type AudioObjectPropertyListenerProc = extern "C" fn(
+        AudioObjectID,
+        u32,
+        *const AudioObjectPropertyAddress,
+        *mut c_void,
+    ) -> OSStatus;
+
     #[repr(C)]
     pub struct MachTimespec {
         pub tv_sec: u32,
@@ -145,7 +154,6 @@ mod ffi {
     }
 
     pub const kAudioUnitType_Output: u32 = fourcc(b"auou");
-    pub const kAudioUnitSubType_DefaultOutput: u32 = fourcc(b"def ");
     pub const kAudioUnitSubType_HALOutput: u32 = fourcc(b"ahal");
     pub const kAudioUnitManufacturer_Apple: u32 = fourcc(b"appl");
 
@@ -153,6 +161,7 @@ mod ffi {
     pub const kAudioUnitProperty_Latency: u32 = 12;
     pub const kAudioUnitProperty_SetRenderCallback: u32 = 23;
     pub const kAudioOutputUnitProperty_CurrentDevice: u32 = 2000;
+    pub const kAudioOutputUnitProperty_ChannelMap: u32 = 2002;
     pub const kAudioOutputUnitProperty_EnableIO: u32 = 2003;
     pub const kAudioOutputUnitProperty_SetInputCallback: u32 = 2005;
 
@@ -167,6 +176,13 @@ mod ffi {
     pub const kAudioUnitRenderAction_OutputIsSilence: u32 = 1 << 4;
 
     pub const kAudioObjectSystemObject: AudioObjectID = 1;
+    pub const kAudioHardwarePropertyDefaultOutputDevice: u32 = fourcc(b"dOut");
+    pub const kAudioHardwarePropertyDevices: u32 = fourcc(b"dev#");
+    pub const kAudioDevicePropertyStreamConfiguration: u32 = fourcc(b"slay");
+    pub const kAudioDevicePropertyPreferredChannelLayout: u32 = fourcc(b"srnd");
+    pub const kAudioDevicePropertyPreferredChannelsForStereo: u32 = fourcc(b"dch2");
+    pub const kAudioFormatProperty_ChannelLayoutForTag: u32 = fourcc(b"cmpl");
+    pub const kAudioFormatProperty_ChannelLayoutForBitmap: u32 = fourcc(b"cmpb");
     pub const kAudioHardwarePropertyDefaultInputDevice: u32 = fourcc(b"dIn ");
     pub const kAudioHardwarePropertyTranslateUIDToDevice: u32 = fourcc(b"uidd");
     pub const kHALOutputParam_Volume: u32 = 14;
@@ -231,6 +247,19 @@ mod ffi {
             offset_frames: u32,
         ) -> OSStatus;
 
+        pub fn AudioFormatGetPropertyInfo(
+            id: u32,
+            spec_size: u32,
+            spec: *const c_void,
+            size: *mut u32,
+        ) -> OSStatus;
+        pub fn AudioFormatGetProperty(
+            id: u32,
+            spec_size: u32,
+            spec: *const c_void,
+            size: *mut u32,
+            data: *mut c_void,
+        ) -> OSStatus;
         pub fn AudioConverterNew(
             inSourceFormat: *const AudioStreamBasicDescription,
             inDestinationFormat: *const AudioStreamBasicDescription,
@@ -264,6 +293,18 @@ mod ffi {
             qualifier: *const c_void,
             outDataSize: *mut u32,
         ) -> OSStatus;
+        pub fn AudioObjectAddPropertyListener(
+            id: AudioObjectID,
+            address: *const AudioObjectPropertyAddress,
+            listener: AudioObjectPropertyListenerProc,
+            clientData: *mut c_void,
+        ) -> OSStatus;
+        pub fn AudioObjectRemovePropertyListener(
+            id: AudioObjectID,
+            address: *const AudioObjectPropertyAddress,
+            listener: AudioObjectPropertyListenerProc,
+            clientData: *mut c_void,
+        ) -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -290,8 +331,8 @@ mod ffi {
 
 use ffi::*;
 
-/// Ring capacity per stream: ~2.7 s of the largest format (48 kHz FLOAT stereo), far above
-/// what the guest driver ever queues (its whole buffer).
+/// Ring capacity per stream: ~2.7 s of 48 kHz FLOAT stereo, ~0.45 s at twelve channels. A
+/// guest buffer that does not fit waits in the queue until the ring drains.
 const RING_BYTES: usize = 1 << 20;
 /// Capture: largest IO slice the input callback accepts (frames).
 const CAPTURE_MAX_FRAMES: usize = 16384;
@@ -516,7 +557,7 @@ fn ticks_to_nanos(ticks: u64) -> u64 {
 /// State shared with a CoreAudio IO thread. Everything the callbacks touch is lock-free.
 struct Shared {
     ring: Ring,
-    /// Playback only: copy of what the render callback hands to CoreAudio.
+    /// Playback only: guest PCM consumed by the callback, before speaker mapping.
     dump: Option<Ring>,
     /// Between START and STOP.
     running: AtomicBool,
@@ -551,12 +592,14 @@ struct Shared {
     unit: AtomicPtr<c_void>,
     /// Capture: AudioUnitRender target, touched only by the IO thread.
     scratch: UnsafeCell<Box<[u8]>>,
+    /// Changed only while the output unit is stopped/uninitialized.
+    mixer: UnsafeCell<Mixer>,
     wake: Arc<Semaphore>,
 }
 
 // SAFETY: `scratch` is only accessed from the IO thread of the single unit using this
 // `Shared`; the rings are SPSC with one producer and one consumer thread each; everything
-// else is atomic.
+// else is atomic. The mixer is changed only with the unit stopped/uninitialized.
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
@@ -564,7 +607,9 @@ impl Shared {
     fn new(direction: Direction, dump: bool, wake: Arc<Semaphore>) -> Self {
         let scratch = match direction {
             Direction::Input => vec![0u8; CAPTURE_MAX_FRAMES * 2 * 4].into_boxed_slice(),
-            Direction::Output => Box::default(),
+            Direction::Output => {
+                vec![0u8; CAPTURE_MAX_FRAMES * MAX_CHANNELS * 4].into_boxed_slice()
+            }
         };
         Self {
             ring: Ring::new(RING_BYTES),
@@ -586,6 +631,7 @@ impl Shared {
             silence_bytes: AtomicU64::new(0),
             unit: AtomicPtr::new(ptr::null_mut()),
             scratch: UnsafeCell::new(scratch),
+            mixer: UnsafeCell::new(Mixer::default()),
             wake,
         }
     }
@@ -603,7 +649,7 @@ extern "C" fn render_output(
     // SAFETY: refcon is the Arc<Shared> kept alive by the HostStream owning the unit, and the
     // unit is stopped and disposed before that Arc is released. `io` holds one interleaved
     // buffer of `mDataByteSize` bytes (the format set on the unit's input scope).
-    let (sh, out) = unsafe {
+    let (sh, device_out) = unsafe {
         let buf = &mut (*io).mBuffers[0];
         if buf.mData.is_null() {
             return 0;
@@ -618,7 +664,12 @@ extern "C" fn render_output(
     sh.callbacks.fetch_add(1, Ordering::Relaxed);
     sh.last_callback.store(now, Ordering::Relaxed);
     let fb = sh.frame_bytes.load(Ordering::Relaxed) as usize;
-    let want = out.len();
+    // SAFETY: the callback exclusively owns scratch; mixer is immutable while the unit runs.
+    let (scratch, mixer) = unsafe { (&mut *sh.scratch.get(), &*sh.mixer.get()) };
+    let frames = device_out.len() / (mixer.output_channels * 4);
+    let want = frames.min(scratch.len() / fb) * fb;
+    let out = &mut scratch[..want];
+    device_out.fill(0);
     let running = sh.running.load(Ordering::Acquire);
     let playable = sh
         .limit
@@ -651,6 +702,7 @@ extern "C" fn render_output(
     if off < want {
         out[off..].fill(sh.silence.load(Ordering::Relaxed));
     }
+    mixer.render(out, device_out);
     if running {
         if off < want {
             sh.silence_bytes
@@ -776,11 +828,13 @@ impl Format {
             | VIRTIO_SND_PCM_FMT_FLOAT => {}
             _ => return None,
         }
-        (1..=2).contains(&p.channels).then_some(Self {
-            format: p.format,
-            rate,
-            channels: p.channels as u32,
-        })
+        (1..=MAX_CHANNELS as u8)
+            .contains(&p.channels)
+            .then_some(Self {
+                format: p.format,
+                rate,
+                channels: p.channels as u32,
+            })
     }
 
     fn sample_bytes(&self) -> u32 {
@@ -866,6 +920,182 @@ fn object_property<T: Copy + Default>(
         )
     };
     (status == 0).then_some(value)
+}
+
+/// Aligned backing storage also handles AudioBufferList's pointer-sized fields.
+fn property_bytes(device: AudioObjectID, selector: u32) -> Option<Vec<u8>> {
+    let addr = property_address(selector, kAudioObjectPropertyScopeOutput);
+    let mut size = 0;
+    // SAFETY: valid address and size pointer; no qualifier.
+    if unsafe { AudioObjectGetPropertyDataSize(device, &addr, 0, ptr::null(), &mut size) } != 0
+        || size == 0
+        || size > 65536
+    {
+        return None;
+    }
+    let mut storage = vec![0u64; (size as usize).div_ceil(8)];
+    let capacity = storage.len() * 8;
+    // SAFETY: u64 allocation is suitably aligned for all CoreAudio property structures.
+    if unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &addr,
+            0,
+            ptr::null(),
+            &mut size,
+            storage.as_mut_ptr().cast(),
+        )
+    } != 0
+        || size as usize > capacity
+    {
+        return None;
+    }
+    // SAFETY: size bytes were initialized in the zero-initialized allocation.
+    Some(unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), size as usize) }.to_vec())
+}
+
+fn device_channels(device: AudioObjectID) -> Option<usize> {
+    let bytes = property_bytes(device, kAudioDevicePropertyStreamConfiguration)?;
+    let count = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    let offset = std::mem::offset_of!(AudioBufferList, mBuffers);
+    let stride = std::mem::size_of::<AudioBuffer>();
+    if bytes.len() < offset + count * stride {
+        return None;
+    }
+    let channels: usize = (0..count)
+        .map(|i| {
+            u32::from_ne_bytes(
+                bytes[offset + i * stride..offset + i * stride + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+        })
+        .sum();
+    (channels > 0).then_some(channels)
+}
+
+fn expanded_layout(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let tag = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    if tag == 0 {
+        return Some(bytes);
+    }
+    let (property, spec) = if tag == 1 << 16 {
+        (
+            kAudioFormatProperty_ChannelLayoutForBitmap,
+            u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?),
+        )
+    } else {
+        (kAudioFormatProperty_ChannelLayoutForTag, tag)
+    };
+    let mut size = 0;
+    // SAFETY: scalar specifier and writable size pointer.
+    if unsafe { AudioFormatGetPropertyInfo(property, 4, (&spec as *const u32).cast(), &mut size) }
+        != 0
+        || size < 12
+        || size > 65536
+    {
+        return None;
+    }
+    let mut storage = vec![0u32; (size as usize).div_ceil(4)];
+    let capacity = storage.len() * 4;
+    // SAFETY: aligned writable buffer of at least size bytes.
+    if unsafe {
+        AudioFormatGetProperty(
+            property,
+            4,
+            (&spec as *const u32).cast(),
+            &mut size,
+            storage.as_mut_ptr().cast(),
+        )
+    } != 0
+        || size as usize > capacity
+    {
+        return None;
+    }
+    bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), size as usize) }.to_vec();
+    Some(bytes)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutputRoute {
+    device: AudioObjectID,
+    /// Physical device order; NONE leaves an unclassified output silent. Shorter than
+    /// `device_channels` only for a device wider than the mixer (stereo, HAL mapping).
+    positions: Vec<u8>,
+    device_channels: usize,
+}
+
+fn output_route(control: &SndControl) -> Option<OutputRoute> {
+    let device = control
+        .output_device()
+        .as_deref()
+        .and_then(resolve_output_device)
+        .or_else(|| {
+            object_property(
+                kAudioObjectSystemObject,
+                kAudioHardwarePropertyDefaultOutputDevice,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        })
+        .filter(|id| *id != 0)?;
+    let channels = device_channels(device)?;
+    if channels > MAX_DEVICE_CHANNELS {
+        // Wider than the mixer (BlackHole 64ch, aggregates, large interfaces): stereo into the
+        // HAL's default channel mapping, as before speaker routing.
+        return Some(OutputRoute {
+            device,
+            positions: vec![VIRTIO_SND_CHMAP_FL, VIRTIO_SND_CHMAP_FR],
+            device_channels: channels,
+        });
+    }
+    let positions = property_bytes(device, kAudioDevicePropertyPreferredChannelLayout)
+        .and_then(expanded_layout)
+        .and_then(|bytes| channel_layout::descriptions(&bytes, channels))
+        .filter(|p| {
+            channels == 1 || (p.contains(&VIRTIO_SND_CHMAP_FL) && p.contains(&VIRTIO_SND_CHMAP_FR))
+        })
+        .unwrap_or_else(|| {
+            let mut positions = vec![VIRTIO_SND_CHMAP_NONE; channels];
+            if channels == 1 {
+                positions[0] = VIRTIO_SND_CHMAP_MONO;
+            } else {
+                let pair: [u32; 2] = object_property(
+                    device,
+                    kAudioDevicePropertyPreferredChannelsForStereo,
+                    kAudioObjectPropertyScopeOutput,
+                )
+                .unwrap_or([1, 2]);
+                let valid =
+                    pair[0] != pair[1] && pair.iter().all(|c| *c > 0 && *c as usize <= channels);
+                let pair = if valid { pair } else { [1, 2] };
+                positions[pair[0] as usize - 1] = VIRTIO_SND_CHMAP_FL;
+                positions[pair[1] as usize - 1] = VIRTIO_SND_CHMAP_FR;
+            }
+            positions
+        });
+    Some(OutputRoute {
+        device,
+        positions,
+        device_channels: channels,
+    })
+}
+
+pub fn playback_maps(control: &SndControl) -> Vec<Vec<u8>> {
+    let route = output_route(control);
+    let maps = channel_layout::guest_maps(
+        route
+            .as_ref()
+            .map_or(&[VIRTIO_SND_CHMAP_FL, VIRTIO_SND_CHMAP_FR][..], |r| {
+                r.positions.as_slice()
+            }),
+    );
+    log::info!(
+        "snd: boot playback supports {} channels; output {:?}; guest maps {:?}",
+        maps.len(),
+        route,
+        maps
+    );
+    maps
 }
 
 fn device_name(device: AudioObjectID) -> String {
@@ -1302,7 +1532,8 @@ struct HostStream {
     /// Control generation last applied.
     seen_generation: u64,
     /// Playback: device the unit was created for (None = the default-output unit).
-    output_target: Option<AudioObjectID>,
+    output_route: Option<OutputRoute>,
+    output_restart_pending: bool,
     /// The unit is stopped because the VM is paused (SndControl::paused) and starts again on
     /// resume.
     suspended: bool,
@@ -1341,7 +1572,8 @@ impl HostStream {
             dump_files: 0,
             control,
             seen_generation: u64::MAX,
-            output_target: None,
+            output_route: None,
+            output_restart_pending: false,
             suspended: false,
             traced_callbacks: 0,
         }
@@ -1415,22 +1647,29 @@ impl HostStream {
         let Some(fmt) = self.format else {
             return; // applied by configure()
         };
-        let target = self
-            .control
-            .output_device()
-            .as_deref()
-            .and_then(resolve_output_device);
-        if target != self.output_target && self.unit.is_some() {
-            // Restart the output on the new device; the ring and the guest stream carry on.
-            let started = self.unit.as_ref().is_some_and(|u| u.started);
+        let route = output_route(&self.control);
+        if route != self.output_route || self.unit.as_ref().is_none_or(|u| !u.initialized) {
+            // Dispose first: no callback may observe the mixer while it is being replaced.
+            self.output_restart_pending |= self.unit.as_ref().is_some_and(|u| u.started);
             self.unit = None;
-            let result =
-                self.configure(fmt)
-                    .and_then(|()| if started { self.start_unit() } else { Ok(()) });
-            if let Err(err) = result {
-                log::error!("snd: stream {}: switching output device: {err}", self.id);
+            self.output_route = None;
+            if route.is_some() {
+                let result = self.configure(fmt).and_then(|()| {
+                    if self.output_restart_pending && !self.control.paused() {
+                        self.start_unit()
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(err) = result {
+                    // Retry at the next housekeeping pass; retain queued guest PCM and clock.
+                    self.unit = None;
+                    log::error!("snd: stream {}: switching output device: {err}", self.id);
+                } else {
+                    self.output_restart_pending = false;
+                    self.trace_state("output switched", None);
+                }
             }
-            self.trace_state("output switched", None);
         }
         if let Some(unit) = self.unit.as_ref() {
             unit.set_volume(self.control.volume());
@@ -1445,12 +1684,13 @@ impl HostStream {
     /// FIFO) and playback carries on from the same sample without an underrun.
     fn follow_pause(&mut self) {
         if self.control.paused() {
+            self.suspended |= self.output_restart_pending;
             if self.unit.as_ref().is_some_and(|u| u.started) {
                 self.stop_unit();
                 self.suspended = true;
                 self.trace_state("suspended (VM paused)", None);
             }
-        } else if self.suspended {
+        } else if self.suspended && self.unit.as_ref().is_some_and(|u| u.initialized) {
             self.suspended = false;
             if let Err(err) = self.start_unit() {
                 log::error!("snd: stream {}: restarting after VM pause: {err}", self.id);
@@ -1469,27 +1709,18 @@ impl HostStream {
         }
         let unit = match self.direction {
             Direction::Output => {
-                // A selected device gets a HAL unit bound to it; otherwise the default-output
-                // unit, which follows the system default device by itself.
-                self.output_target = self
-                    .control
-                    .output_device()
-                    .as_deref()
-                    .and_then(resolve_output_device);
-                let unit = match self.output_target {
-                    Some(device) => {
-                        let unit = Unit::new(kAudioUnitSubType_HALOutput)?;
-                        unit.set(
-                            kAudioOutputUnitProperty_CurrentDevice,
-                            kAudioUnitScope_Global,
-                            0,
-                            &device,
-                            "CurrentDevice(output)",
-                        )?;
-                        unit
-                    }
-                    None => Unit::new(kAudioUnitSubType_DefaultOutput)?,
-                };
+                let route = output_route(&self.control).ok_or_else(|| {
+                    Error::UnexpectedAudioBackendError("no usable output device".into())
+                })?;
+                let unit = Unit::new(kAudioUnitSubType_HALOutput)?;
+                unit.set(
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &route.device,
+                    "CurrentDevice(output)",
+                )?;
+                self.output_route = Some(route);
                 let cb = AURenderCallbackStruct {
                     inputProc: render_output,
                     inputProcRefCon: self.refcon(),
@@ -1545,13 +1776,50 @@ impl HostStream {
         unit.uninitialize();
         match self.direction {
             Direction::Output => {
+                let route = self.output_route.as_ref().unwrap();
+                let source = self
+                    .control
+                    .playback_maps()
+                    .get(fmt.channels as usize - 1)
+                    .ok_or(Error::UnexpectedAudioBackendConfiguration)?;
+                let mixer = Mixer::new(fmt.format, source, &route.positions);
                 unit.set(
                     kAudioUnitProperty_StreamFormat,
                     kAudioUnitScope_Input,
                     0,
-                    &fmt.asbd(),
+                    &float_asbd(fmt.rate as f64, mixer.output_channels as u32),
                     "StreamFormat(output)",
                 )?;
+                // Identity map over every physical channel. A device wider than the mixer
+                // (stereo route) keeps the HAL's default mapping instead.
+                if route.device_channels == mixer.output_channels {
+                    let map: Vec<i32> = (0..mixer.output_channels as i32).collect();
+                    // SAFETY: map is a live array of physical output-channel indices.
+                    check(
+                        unsafe {
+                            AudioUnitSetProperty(
+                                unit.au,
+                                kAudioOutputUnitProperty_ChannelMap,
+                                kAudioUnitScope_Input,
+                                0,
+                                map.as_ptr().cast(),
+                                (map.len() * 4) as u32,
+                            )
+                        },
+                        "ChannelMap(output)",
+                    )?;
+                }
+                // SAFETY: configure uninitialized the unit, so no render callback can read it.
+                unsafe {
+                    *self.shared.mixer.get() = mixer;
+                }
+                log::info!(
+                    "snd: stream {} routes guest {:?} to '{}' speakers {:?}",
+                    self.id,
+                    source,
+                    device_name(route.device),
+                    route.positions
+                );
                 self.shared
                     .frame_bytes
                     .store(fmt.frame_bytes(), Ordering::Relaxed);
@@ -2035,6 +2303,29 @@ struct Inner {
     hosts: Mutex<Vec<HostStream>>,
     wake: Arc<Semaphore>,
     quit: AtomicBool,
+    /// Set by `route_listener`: recheck the output route on the next pass.
+    route_changed: AtomicBool,
+}
+
+/// System properties after which the output route is rechecked at once: the default output
+/// (AirPods connecting, Control Center) and the device list (a selected device unplugged).
+const ROUTE_SELECTORS: [u32; 2] = [
+    kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyDevices,
+];
+
+extern "C" fn route_listener(
+    _object: AudioObjectID,
+    _count: u32,
+    _addresses: *const AudioObjectPropertyAddress,
+    data: *mut c_void,
+) -> OSStatus {
+    // SAFETY: data is the Inner of a CoreAudioBackend, which removes this listener before it
+    // releases its reference.
+    let inner = unsafe { &*(data as *const Inner) };
+    inner.route_changed.store(true, Ordering::Release);
+    inner.wake.signal();
+    0
 }
 
 fn pump_thread(inner: Arc<Inner>) {
@@ -2045,8 +2336,10 @@ fn pump_thread(inner: Arc<Inner>) {
         inner.wake.wait(timeout);
         timeout = HOUSEKEEPING;
         let mut hosts = inner.hosts.lock().unwrap();
+        let recheck =
+            inner.route_changed.swap(false, Ordering::AcqRel) || last.elapsed() >= HOUSEKEEPING;
         for host in hosts.iter_mut() {
-            host.apply_control(last.elapsed() >= HOUSEKEEPING);
+            host.apply_control(recheck);
             host.pump(&inner.streams);
             if let Some(due) = host.next_completion() {
                 timeout = timeout.min(due);
@@ -2083,12 +2376,31 @@ impl CoreAudioBackend {
             hosts: Mutex::new(hosts),
             wake,
             quit: AtomicBool::new(false),
+            route_changed: AtomicBool::new(false),
         });
         let pump_inner = inner.clone();
         let pump = std::thread::Builder::new()
             .name("virtio-snd coreaudio".into())
             .spawn(move || pump_thread(pump_inner))
             .map_err(|e| Error::UnexpectedAudioBackendError(e.to_string()))?;
+        for selector in ROUTE_SELECTORS {
+            let addr = property_address(selector, kAudioObjectPropertyScopeGlobal);
+            // SAFETY: `inner` outlives the registration; Drop removes it first.
+            let status = unsafe {
+                AudioObjectAddPropertyListener(
+                    kAudioObjectSystemObject,
+                    &addr,
+                    route_listener,
+                    Arc::as_ptr(&inner) as *mut c_void,
+                )
+            };
+            if status != 0 {
+                log::warn!(
+                    "snd: output route listener {selector:#x}: OSStatus {status}; the output \
+                     follows device changes once a second"
+                );
+            }
+        }
         Ok(Self {
             inner,
             pump: Some(pump),
@@ -2127,6 +2439,18 @@ impl CoreAudioBackend {
 
 impl Drop for CoreAudioBackend {
     fn drop(&mut self) {
+        for selector in ROUTE_SELECTORS {
+            let addr = property_address(selector, kAudioObjectPropertyScopeGlobal);
+            // SAFETY: same address, proc and client data as registered in new().
+            unsafe {
+                AudioObjectRemovePropertyListener(
+                    kAudioObjectSystemObject,
+                    &addr,
+                    route_listener,
+                    Arc::as_ptr(&self.inner) as *mut c_void,
+                )
+            };
+        }
         self.inner.quit.store(true, Ordering::Release);
         self.inner.wake.signal();
         if let Some(pump) = self.pump.take() {

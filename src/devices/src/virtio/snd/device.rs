@@ -74,7 +74,16 @@ impl VirtioDevice for Snd {
         let config = VirtioSoundConfig {
             jacks: 0.into(),
             streams: 2.into(),
-            chmaps: 1.into(),
+            chmaps: {
+                #[cfg(target_os = "macos")]
+                {
+                    (self.control.playback_maps().len() as u32 + 2).into()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    2.into()
+                }
+            },
         };
 
         let config_slice = config.as_slice();

@@ -24,6 +24,8 @@ pub use self::audio_backends::output_device_exists;
 /// Host-side audio settings changed at runtime (krun_snd_set_*), shared between the embedder
 /// and the audio backend. Every change bumps `generation` and wakes the backend.
 pub struct SndControl {
+    #[cfg(target_os = "macos")]
+    playback_maps: std::sync::OnceLock<Vec<Vec<u8>>>,
     /// CoreAudio device UID of the output, None = the system default (followed).
     output_device: Mutex<Option<String>>,
     gain: AtomicU32,
@@ -38,6 +40,8 @@ pub struct SndControl {
 impl Default for SndControl {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            playback_maps: std::sync::OnceLock::new(),
             output_device: Mutex::new(None),
             gain: AtomicU32::new(1.0f32.to_bits()),
             mute: AtomicBool::new(false),
@@ -50,6 +54,13 @@ impl Default for SndControl {
 }
 
 impl SndControl {
+    /// Frozen when the guest first reads config; virtio-snd/ALSA cache PCM capabilities.
+    #[cfg(target_os = "macos")]
+    pub fn playback_maps(&self) -> &Vec<Vec<u8>> {
+        self.playback_maps
+            .get_or_init(|| audio_backends::playback_maps(self))
+    }
+
     /// Measured in a SteamOS guest: PipeWire stalls of 25-40 ms under load (Steam startup)
     /// starve a smaller host buffer.
     pub const DEFAULT_BUFFER_MS: u32 = 40;
@@ -162,8 +173,9 @@ mod defs {
         | (1 << VIRTIO_SND_PCM_RATE_48000);
 
     pub const CHANNELS_MIN: u8 = 1;
+    /// Upper bound only: the worker narrows playback to the boot layout and capture to stereo.
     #[cfg(target_os = "macos")]
-    pub const CHANNELS_MAX: u8 = 2;
+    pub const CHANNELS_MAX: u8 = 12;
     #[cfg(not(target_os = "macos"))]
     pub const CHANNELS_MAX: u8 = 6;
 

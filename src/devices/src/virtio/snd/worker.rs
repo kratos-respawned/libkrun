@@ -47,7 +47,8 @@ impl SndWorker {
         stop_fd: EventFd,
         control: Arc<SndControl>,
     ) -> Self {
-        let streams = vec![
+        #[allow(unused_mut)]
+        let mut streams = vec![
             Stream {
                 id: 0,
                 direction: Direction::Output,
@@ -59,12 +60,22 @@ impl SndWorker {
                 ..Stream::default()
             },
         ];
+        #[cfg(target_os = "macos")]
+        {
+            streams[0].channels_max = control.playback_maps().len() as u8;
+            streams[1].channels_max = 2;
+        }
         let streams_no = streams.len();
         let streams = Arc::new(RwLock::new(streams));
         let jacks: Arc<RwLock<Vec<VirtioSoundJackInfo>>> = Arc::new(RwLock::new(Vec::new()));
-        let mut positions = [VIRTIO_SND_CHMAP_NONE; VIRTIO_SND_CHMAP_MAX_SIZE];
-        positions[0] = VIRTIO_SND_CHMAP_FL;
-        positions[1] = VIRTIO_SND_CHMAP_FR;
+        #[cfg(not(target_os = "macos"))]
+        let positions = {
+            let mut positions = [VIRTIO_SND_CHMAP_NONE; VIRTIO_SND_CHMAP_MAX_SIZE];
+            positions[0] = VIRTIO_SND_CHMAP_FL;
+            positions[1] = VIRTIO_SND_CHMAP_FR;
+            positions
+        };
+        #[cfg(not(target_os = "macos"))]
         let chmaps_info: Vec<VirtioSoundChmapInfo> = vec![
             VirtioSoundChmapInfo {
                 direction: VIRTIO_SND_D_OUTPUT,
@@ -79,6 +90,29 @@ impl SndWorker {
                 ..VirtioSoundChmapInfo::default()
             },
         ];
+        #[cfg(target_os = "macos")]
+        let chmaps_info: Vec<VirtioSoundChmapInfo> = control
+            .playback_maps()
+            .iter()
+            .map(|map| (VIRTIO_SND_D_OUTPUT, map.clone()))
+            .chain([
+                (VIRTIO_SND_D_INPUT, vec![super::VIRTIO_SND_CHMAP_MONO]),
+                (
+                    VIRTIO_SND_D_INPUT,
+                    vec![VIRTIO_SND_CHMAP_FL, VIRTIO_SND_CHMAP_FR],
+                ),
+            ])
+            .map(|(direction, map)| {
+                let mut positions = [VIRTIO_SND_CHMAP_NONE; VIRTIO_SND_CHMAP_MAX_SIZE];
+                positions[..map.len()].copy_from_slice(&map);
+                VirtioSoundChmapInfo {
+                    direction,
+                    channels: map.len() as u8,
+                    positions,
+                    ..VirtioSoundChmapInfo::default()
+                }
+            })
+            .collect();
         let chmaps: Arc<RwLock<Vec<VirtioSoundChmapInfo>>> = Arc::new(RwLock::new(chmaps_info));
 
         let audio_backend = RwLock::new(

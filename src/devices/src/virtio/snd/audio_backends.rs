@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
 
 #[cfg(target_os = "macos")]
+mod channel_layout;
+#[cfg(target_os = "macos")]
 mod coreaudio;
 #[cfg(target_os = "linux")]
 mod pipewire;
@@ -9,9 +11,9 @@ mod pipewire;
 use std::sync::{Arc, RwLock};
 
 #[cfg(target_os = "macos")]
-pub use self::coreaudio::output_device_exists;
-#[cfg(target_os = "macos")]
 use self::coreaudio::CoreAudioBackend;
+#[cfg(target_os = "macos")]
+pub use self::coreaudio::{output_device_exists, playback_maps};
 #[cfg(target_os = "linux")]
 use self::pipewire::PwBackend;
 use super::{stream::Stream, BackendType, Result, SndControl, VirtioSndPcmSetParams};
