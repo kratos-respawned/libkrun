@@ -874,6 +874,20 @@ int32_t krun_snd_set_output_device(uint32_t ctx_id, const char *coreaudio_device
 int32_t krun_snd_set_volume(uint32_t ctx_id, float gain, bool mute);
 
 /**
+ * Observe guest playback before host gain/mute and physical speaker routing (macOS).
+ * Samples are interleaved Float32, frames per channel, at sample_rate Hz. positions has
+ * channels entries using VirtIO/ALSA VIRTIO_SND_CHMAP_* speaker identifiers, in sample order.
+ * Both pointers are borrowed for the callback only. Delivery is on the non-realtime pump
+ * thread; the callback must return promptly and must not call a krun API.
+ * NULL disables the tap. Replacing/disabling waits for any callback to finish, so userdata
+ * can then be freed. Silence/paused playback need not produce callbacks.
+ */
+typedef void (*krun_snd_playback_tap)(const float *samples, uint32_t frames,
+                                    uint32_t sample_rate, uint32_t channels,
+                                    const uint8_t *positions, void *userdata);
+int32_t krun_snd_set_playback_tap(uint32_t ctx_id, krun_snd_playback_tap callback, void *userdata);
+
+/**
  * Sets the playback buffer the host keeps on top of what the guest queues (default 40 ms).
  * Smaller = lower latency but crackles if the guest is starved of CPU; larger = more robust.
  * The guest is told the total delay (latency_bytes), so A/V sync stays correct either way.

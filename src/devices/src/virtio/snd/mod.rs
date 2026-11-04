@@ -21,6 +21,9 @@ pub use stream::Stream;
 #[cfg(target_os = "macos")]
 pub use self::audio_backends::output_device_exists;
 
+/// The pump owns the sample memory; unregister waits for an outstanding callback.
+pub type PlaybackTap = unsafe extern "C" fn(*const f32, u32, u32, u32, *const u8, *mut std::ffi::c_void);
+
 /// Host-side audio settings changed at runtime (krun_snd_set_*), shared between the embedder
 /// and the audio backend. Every change bumps `generation` and wakes the backend.
 pub struct SndControl {
@@ -35,6 +38,7 @@ pub struct SndControl {
     paused: AtomicBool,
     generation: AtomicU64,
     waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    playback_tap: Mutex<Option<(PlaybackTap, usize)>>,
 }
 
 impl Default for SndControl {
@@ -49,11 +53,26 @@ impl Default for SndControl {
             paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             waker: Mutex::new(None),
+            playback_tap: Mutex::new(None),
         }
     }
 }
 
 impl SndControl {
+    pub fn set_playback_tap(&self, callback: Option<PlaybackTap>, userdata: usize) {
+        *self.playback_tap.lock().unwrap() = callback.map(|f| (f, userdata));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_playback_tap(&self, f: impl FnOnce(PlaybackTap, *mut std::ffi::c_void)) -> bool {
+        if let Some((callback, userdata)) = *self.playback_tap.lock().unwrap() {
+            f(callback, userdata as *mut std::ffi::c_void);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Frozen when the guest first reads config; virtio-snd/ALSA cache PCM capabilities.
     #[cfg(target_os = "macos")]
     pub fn playback_maps(&self) -> &Vec<Vec<u8>> {

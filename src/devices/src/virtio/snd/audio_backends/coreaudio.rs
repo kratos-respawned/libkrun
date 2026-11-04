@@ -1528,6 +1528,8 @@ struct HostStream {
     dump_path: Option<PathBuf>,
     dump: Option<(Format, Dump)>,
     dump_files: u32,
+    tap_pending: Vec<u8>,
+    tap_samples: Vec<f32>,
     control: Arc<SndControl>,
     /// Control generation last applied.
     seen_generation: u64,
@@ -1570,6 +1572,8 @@ impl HostStream {
             dump_path,
             dump: None,
             dump_files: 0,
+            tap_pending: Vec::new(),
+            tap_samples: Vec::new(),
             control,
             seen_generation: u64::MAX,
             output_route: None,
@@ -1771,6 +1775,7 @@ impl HostStream {
 
     /// (Re)configure the unit for `fmt`. The unit is left initialized and stopped.
     fn configure(&mut self, fmt: Format) -> Result<()> {
+        self.tap_pending.clear();
         self.create_unit()?;
         let unit = self.unit.as_mut().unwrap();
         unit.uninitialize();
@@ -2123,7 +2128,41 @@ impl HostStream {
             let n = unsafe {
                 ring.produce(remaining, |dst| match buf.read_output(dst) {
                     Ok(len) => {
+                        let start = buf.pos;
                         buf.pos += len as usize;
+                        if let Some(fmt) = self.format {
+                            let tapped = self.control.with_playback_tap(|callback, userdata| {
+                                // A tap enabled at a ring wrap may start inside a guest frame.
+                                let frame_bytes = fmt.frame_bytes() as usize;
+                                let skip = if self.tap_pending.is_empty() {
+                                    (frame_bytes - start % frame_bytes) % frame_bytes
+                                } else { 0 };
+                                self.tap_pending.extend_from_slice(&dst[skip.min(len as usize)..len as usize]);
+                                let bytes = fmt.sample_bytes() as usize;
+                                let complete = self.tap_pending.len() / fmt.frame_bytes() as usize
+                                    * fmt.frame_bytes() as usize;
+                                self.tap_samples.clear();
+                                self.tap_samples.extend(self.tap_pending[..complete].chunks_exact(bytes).map(|v| {
+                                    match fmt.format {
+                                        VIRTIO_SND_PCM_FMT_U8 => (v[0] as f32 - 128.0) / 128.0,
+                                        VIRTIO_SND_PCM_FMT_S16 => i16::from_le_bytes(v.try_into().unwrap()) as f32 / 32768.0,
+                                        VIRTIO_SND_PCM_FMT_S32 => i32::from_le_bytes(v.try_into().unwrap()) as f32 / 2147483648.0,
+                                        _ => {
+                                            let sample = f32::from_le_bytes(v.try_into().unwrap());
+                                            if sample.is_finite() { sample } else { 0.0 }
+                                        }
+                                    }
+                                }));
+                                if complete != 0 {
+                                    let positions = &self.control.playback_maps()[fmt.channels as usize - 1];
+                                    // SAFETY: samples and positions remain borrowed for this call.
+                                    callback(self.tap_samples.as_ptr(), (self.tap_samples.len() / fmt.channels as usize) as u32,
+                                             fmt.rate, fmt.channels, positions.as_ptr(), userdata);
+                                    self.tap_pending.drain(..complete);
+                                }
+                            });
+                            if !tapped { self.tap_pending.clear(); }
+                        }
                         len as usize
                     }
                     Err(_) => {

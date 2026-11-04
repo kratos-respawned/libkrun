@@ -2097,6 +2097,26 @@ pub extern "C" fn krun_snd_set_buffer_ms(ctx_id: u32, ms: u32) -> i32 {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn krun_snd_set_playback_tap(
+    ctx_id: u32,
+    callback: Option<unsafe extern "C" fn(*const f32, u32, u32, u32, *const u8, *mut libc::c_void)>,
+    userdata: *mut libc::c_void,
+) -> i32 {
+    #[cfg(all(feature = "snd", target_os = "macos"))]
+    {
+        with_snd_control(ctx_id, |control| {
+            control.set_playback_tap(callback, userdata as usize);
+            KRUN_SUCCESS
+        })
+    }
+    #[cfg(not(all(feature = "snd", target_os = "macos")))]
+    {
+        let _ = (ctx_id, callback, userdata);
+        -libc::ENOTSUP
+    }
+}
+
 /// Pause controls of started VMs (krun_pause / krun_resume).
 #[cfg(target_os = "macos")]
 static VM_PAUSES: Lazy<Mutex<HashMap<u32, std::sync::Arc<vmm::VmPause>>>> =
