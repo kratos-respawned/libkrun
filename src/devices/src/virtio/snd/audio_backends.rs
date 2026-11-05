@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
 
 #[cfg(target_os = "macos")]
+mod capture;
+#[cfg(target_os = "macos")]
 mod channel_layout;
 #[cfg(target_os = "macos")]
 mod coreaudio;
