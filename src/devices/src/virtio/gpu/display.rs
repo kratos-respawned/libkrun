@@ -81,9 +81,12 @@ impl DisplayInfo {
     }
 }
 
-/// The largest width, height (pixels) and physical size (mm) a generated EDID
-/// can describe: its detailed timing descriptor has 12-bit fields.
-pub const MAX_RESIZE_DIMENSION: u32 = 4095;
+/// The largest width and height (pixels) of a resize: Linux virtio-gpu's mode
+/// limit (XRES_MAX, YRES_MAX). Sides above 4095 are advertised with DisplayID.
+pub const MAX_RESIZE_DIMENSION: u32 = 8192;
+/// The largest physical width and height (mm) a generated EDID can describe:
+/// its detailed timing descriptor has 12-bit fields.
+pub const MAX_RESIZE_MILLIMETERS: u32 = 4095;
 
 /// A display size change requested at runtime (krun_display_resize).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +100,7 @@ pub struct DisplayResize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayResizeError {
-    /// Zero size, or larger than MAX_RESIZE_DIMENSION.
+    /// Zero size, or larger than MAX_RESIZE_DIMENSION or MAX_RESIZE_MILLIMETERS.
     InvalidSize,
     /// No display with this id.
     InvalidDisplay,
@@ -111,8 +114,8 @@ impl DisplayResize {
         let fits = |v: u32| (1..=MAX_RESIZE_DIMENSION).contains(&v);
         if !fits(self.width)
             || !fits(self.height)
-            || u32::from(self.width_mm) > MAX_RESIZE_DIMENSION
-            || u32::from(self.height_mm) > MAX_RESIZE_DIMENSION
+            || u32::from(self.width_mm) > MAX_RESIZE_MILLIMETERS
+            || u32::from(self.height_mm) > MAX_RESIZE_MILLIMETERS
         {
             return Err(DisplayResizeError::InvalidSize);
         }
@@ -295,9 +298,14 @@ mod tests {
             let t = &edid[151..171];
             let clock = (u32::from(t[0]) | (u32::from(t[1]) << 8) | (u32::from(t[2]) << 16)) + 1;
             let dimension = |i| u32::from(u16::from_le_bytes([t[i], t[i + 1]])) + 1;
-            assert_eq!((dimension(4), dimension(12)), (width, height));
-            f64::from(clock) * 10_000.0
-                / f64::from((width + dimension(6)) * (height + dimension(14)))
+            let (w, h) = (dimension(4), dimension(12));
+            // The base DTD describes the same mode unless a side exceeds its 12 bits.
+            if w <= 4095 && h <= 4095 {
+                assert_eq!((w, h), (width, height));
+            }
+            let refresh =
+                f64::from(clock) * 10_000.0 / f64::from((w + dimension(6)) * (h + dimension(14)));
+            return (w, h, refresh, width_mm, height_mm);
         } else {
             clock_hz / f64::from((width + hblank) * (height + vblank))
         };
@@ -349,6 +357,21 @@ mod tests {
     }
 
     #[test]
+    fn resize_to_wide_modes_advertises_the_full_size() {
+        let mut display = DisplayInfo::new(1920, 1080);
+        for (w, h, wmm, hmm) in [(5120, 1440, 1196, 336), (8192, 8192, 600, 600)] {
+            assert_eq!(display.resize(&resize(w, h, wmm, hmm)), Ok(true));
+            let edid = display.edid_bytes();
+            assert_eq!(edid.len(), 256);
+            let (pw, ph, hz, pwmm, phmm) = preferred_mode(&edid);
+            assert_eq!((pw, ph, pwmm, phmm), (w, h, wmm, hmm));
+            assert!((hz - 60.0).abs() < 0.5, "{w}x{h}: {hz} Hz");
+        }
+        assert_eq!(display.resize(&resize(1920, 1080, 531, 299)), Ok(true));
+        assert_eq!(display.edid_bytes().len(), 128);
+    }
+
+    #[test]
     fn resize_transitions_between_legacy_and_displayid() {
         let mut display = DisplayInfo::new(1920, 1080);
         display.edid = DisplayInfoEdid::Generated(EdidParams {
@@ -373,8 +396,10 @@ mod tests {
         for bad in [
             resize(0, 800, 339, 212),
             resize(1280, 0, 339, 212),
-            resize(4096, 800, 339, 212),
+            resize(8193, 800, 339, 212),
+            resize(1280, 8193, 339, 212),
             resize(1280, 800, 4096, 212),
+            resize(1280, 800, 339, 4096),
         ] {
             assert_eq!(display.resize(&bad), Err(DisplayResizeError::InvalidSize));
         }

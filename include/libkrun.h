@@ -754,8 +754,8 @@ int32_t krun_display_set_physical_size(uint32_t ctx_id, uint32_t display_id, uin
  * Arguments:
  *  "ctx_id"      - the configuration context ID.
  *  "display_id"  - the ID of the display (range: 0 to KRUN_MAX_DISPLAYS - 1)
- *  "width"       - new width in pixels, 1..4095 (EDID detailed timing limit)
- *  "height"      - new height in pixels, 1..4095
+ *  "width"       - new width in pixels, 1..8192 (above 4095: EDID with a DisplayID extension)
+ *  "height"      - new height in pixels, 1..8192
  *  "width_mm"    - physical width in millimeters, 0..4095 (0: unknown)
  *  "height_mm"   - physical height in millimeters, 0..4095 (0: unknown)
  *

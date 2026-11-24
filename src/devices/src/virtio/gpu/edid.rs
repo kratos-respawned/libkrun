@@ -32,6 +32,8 @@ const REDUCED_HORIZONTAL_FRONT_PORCH: u16 = 48;
 const REDUCED_HORIZONTAL_SYNC_PULSE: u16 = 32;
 // Largest pixel clock (10 kHz units) the detailed timing holds, rounded down to 100 kHz.
 const MAX_PIXEL_CLOCK: u64 = 65530;
+// Largest width or height the detailed timing holds (12-bit fields).
+const MAX_DTD_DIMENSION: u32 = 4095;
 const MILLIMETERS_PER_INCH: f32 = 25.4;
 
 #[derive(Copy, Clone)]
@@ -100,6 +102,23 @@ impl EdidInfo {
         self.wanted_pixel_clock().min(MAX_PIXEL_CLOCK) as u16
     }
 
+    /// The mode the base EDID's detailed timing describes. A side above its 12-bit
+    /// fields gets the largest mode with the same aspect ratio that fits; the
+    /// DisplayID extension advertises the requested size.
+    fn legacy_mode(&self) -> Self {
+        let long = self.width.max(self.height);
+        if long <= MAX_DTD_DIMENSION {
+            return *self;
+        }
+        let fit =
+            |v: u32| (u64::from(v) * u64::from(MAX_DTD_DIMENSION) / u64::from(long)).max(1) as u32;
+        Self {
+            width: fit(self.width),
+            height: fit(self.height),
+            ..*self
+        }
+    }
+
     pub fn width_centimeters(&self) -> u8 {
         (self.width_millimeters / 10).min(u8::MAX.into()) as u8
     }
@@ -109,7 +128,10 @@ impl EdidInfo {
     }
 
     pub fn bytes(self) -> Box<[u8]> {
-        let extended = self.wanted_pixel_clock() > MAX_PIXEL_CLOCK;
+        let legacy = self.legacy_mode();
+        let extended = self.wanted_pixel_clock() > MAX_PIXEL_CLOCK
+            || legacy.width != self.width
+            || legacy.height != self.height;
         let length = EDID_DATA_LENGTH * if extended { 2 } else { 1 };
         let mut edid_box: Box<[u8]> = vec![0; length].into_boxed_slice();
         let edid = &mut edid_box[..];
@@ -117,11 +139,11 @@ impl EdidInfo {
         populate_header(edid);
         populate_edid_version(edid);
         populate_size(edid, &self);
-        populate_standard_timings(edid, &self);
+        populate_standard_timings(edid, &legacy);
 
         // 4 available descriptor blocks
         let block0 = &mut edid[54..72];
-        populate_detailed_timing(block0, &self);
+        populate_detailed_timing(block0, &legacy);
 
         let block1 = &mut edid[72..90];
         populate_display_name(block1);
@@ -140,7 +162,7 @@ impl EdidInfo {
 }
 
 // DisplayID 1.3 Type I timing, adapted from ChromiumOS crosvm.
-// Unlike the base EDID DTD, this supports a 24-bit pixel clock.
+// Unlike the base EDID DTD, this supports a 24-bit pixel clock and 16-bit sizes.
 fn populate_displayid_extension(ext: &mut [u8], info: &EdidInfo) {
     assert_eq!(ext.len(), EDID_DATA_LENGTH);
 
@@ -519,9 +541,10 @@ mod tests {
     #[test]
     fn extension_starts_above_legacy_clock_limit() {
         let mut info = EdidInfo::new(3840, 2160, &EdidParams::default());
-        // Isolate the rounded clock boundary from the blanking selection.
-        info.width = 6553;
-        info.height = 1000;
+        // Isolate the rounded clock boundary from the blanking selection, with
+        // both sides inside the base DTD's 12-bit fields.
+        info.width = 4093;
+        info.height = 1601;
         info.horizontal_blanking = 0;
         info.vertical_blanking = 0;
         info.refresh_rate = 100;
@@ -534,6 +557,43 @@ mod tests {
         let extended = info.bytes();
         assert_eq!(extended.len(), 256);
         checksums(&extended);
+    }
+
+    #[test]
+    fn wide_modes_use_displayid_with_a_legacy_fallback() {
+        let hi = |lsb: u8, msb: u8| u32::from(lsb) | (u32::from(msb) << 8);
+        for (width, height, fallback) in [
+            (5120, 1440, (4095, 1151)),
+            (4096, 2160, (4095, 2159)),
+            (1440, 5120, (1151, 4095)),
+            (7680, 2160, (4095, 1151)),
+        ] {
+            let edid = EdidInfo::new(width, height, &EdidParams::default()).bytes();
+            assert_eq!(edid.len(), 256, "{width}x{height}");
+            checksums(&edid);
+            let t = &edid[151..171];
+            let clock = (u32::from(t[0]) | (u32::from(t[1]) << 8) | (u32::from(t[2]) << 16)) + 1;
+            let dimension = |i| u32::from(u16::from_le_bytes([t[i], t[i + 1]])) + 1;
+            assert_eq!((dimension(4), dimension(12)), (width, height));
+            assert_eq!(t[3], 0x88);
+            let refresh = f64::from(clock) * 10_000.0
+                / f64::from((width + dimension(6)) * (height + dimension(14)));
+            assert!(
+                (refresh - 60.0).abs() < 0.5,
+                "{width}x{height}: {refresh} Hz"
+            );
+            // The base DTD keeps the aspect ratio and the refresh at a size it can hold.
+            let dtd = &edid[54..72];
+            let (w, h) = (hi(dtd[2], dtd[4] >> 4), hi(dtd[5], dtd[7] >> 4));
+            assert_eq!((w, h), fallback, "{width}x{height}");
+            let clock = f64::from(u16::from_le_bytes([dtd[0], dtd[1]])) * 10_000.0;
+            let refresh =
+                clock / f64::from((w + hi(dtd[3], dtd[4] & 0xf)) * (h + hi(dtd[6], dtd[7] & 0xf)));
+            assert!(
+                (refresh - 60.0).abs() < 0.5,
+                "{width}x{height} fallback: {refresh} Hz"
+            );
+        }
     }
 
     #[test]
