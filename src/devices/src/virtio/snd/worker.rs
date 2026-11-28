@@ -9,7 +9,7 @@ use utils::eventfd::EventFd;
 use vm_memory::{ByteValued, Bytes, GuestMemoryMmap};
 
 use super::super::DeviceQueue;
-use super::audio_backends::{alloc_audio_backend, AudioBackend};
+use super::audio_backends::{alloc_audio_backend, AudioBackend, ControlRequest};
 use super::defs::{CTL_INDEX, EVT_INDEX, QUEUE_INDEXES, RXQ_INDEX, TXQ_INDEX};
 use super::stream::{Error as StreamError, Stream};
 use super::virtio_sound::{
@@ -324,6 +324,9 @@ impl SndWorker {
                 return Ok(());
             }
         };
+        // Until the reply is queued: a request still running after the guest's 1 s timeout
+        // is logged with the host step it is in.
+        let _request = ControlRequest::begin(code.name());
         match code {
             ControlMessageKind::ChmapInfo => {
                 if descriptors.len() != 3 {

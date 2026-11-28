@@ -49,7 +49,7 @@ use super::super::{
 };
 use super::capture::{CaptureWorker, Operation};
 use super::channel_layout::{self, Mixer, MAX_CHANNELS, MAX_DEVICE_CHANNELS};
-use super::AudioBackend;
+use super::{control_stage, AudioBackend};
 
 #[allow(non_upper_case_globals, non_snake_case, clippy::upper_case_acronyms)]
 mod ffi {
@@ -1743,9 +1743,11 @@ impl HostStream {
         }
         let unit = match self.direction {
             Direction::Output => {
+                control_stage("playback output device lookup");
                 let route = output_route(&self.control).ok_or_else(|| {
                     Error::UnexpectedAudioBackendError("no usable output device".into())
                 })?;
+                control_stage("playback AudioComponentInstanceNew/CurrentDevice");
                 let unit = Unit::new(kAudioUnitSubType_HALOutput)?;
                 unit.set(
                     kAudioOutputUnitProperty_CurrentDevice,
@@ -1806,8 +1808,18 @@ impl HostStream {
     /// (Re)configure the unit for `fmt`. The unit is left initialized and stopped.
     fn configure(&mut self, fmt: Format) -> Result<()> {
         self.tap_pending.clear();
+        // A unit created ahead by the warm-up has no format yet, so a default-device change
+        // since then was not followed (apply_control waits for a format): recheck it once.
+        if self.direction == Direction::Output && self.format.is_none() && self.unit.is_some() {
+            control_stage("playback output device lookup");
+            if output_route(&self.control) != self.output_route {
+                self.unit = None;
+                self.output_route = None;
+            }
+        }
         self.create_unit()?;
         let unit = self.unit.as_mut().unwrap();
+        control_stage("AudioUnitUninitialize");
         unit.uninitialize();
         match self.direction {
             Direction::Output => {
@@ -1818,6 +1830,7 @@ impl HostStream {
                     .get(fmt.channels as usize - 1)
                     .ok_or(Error::UnexpectedAudioBackendConfiguration)?;
                 let mixer = Mixer::new(fmt.format, source, &route.positions);
+                control_stage("playback StreamFormat/ChannelMap");
                 unit.set(
                     kAudioUnitProperty_StreamFormat,
                     kAudioUnitScope_Input,
@@ -1909,11 +1922,14 @@ impl HostStream {
         }
         self.shared.channels.store(fmt.channels, Ordering::Relaxed);
         self.shared.silence.store(fmt.silence(), Ordering::Relaxed);
+        control_stage("AudioUnitInitialize");
         unit.initialize()?;
         if self.direction == Direction::Output {
+            control_stage("playback volume");
             unit.set_volume(self.control.volume());
         }
         self.format = Some(fmt);
+        control_stage("output latency query");
         self.update_latency();
         Ok(())
     }
@@ -2504,6 +2520,24 @@ impl CoreAudioBackend {
             .name("virtio-snd coreaudio".into())
             .spawn(move || pump_thread(pump_inner))
             .map_err(|e| Error::UnexpectedAudioBackendError(e.to_string()))?;
+        // Create the playback unit while the guest boots: on a cold CoreAudio the first
+        // AudioComponentInstanceNew/CurrentDevice took 2 s here, longer than the guest's 1 s
+        // control timeout, so its first PCM_PREPARE (and the SET_PARAMS behind it) timed out
+        // (STEAMAC-DA). PREPARE waits on the stream lock if this is still running.
+        let warm_inner = inner.clone();
+        std::thread::Builder::new()
+            .name("virtio-snd warm-up".into())
+            .spawn(move || {
+                for host in &warm_inner.hosts {
+                    let mut host = host.lock().unwrap();
+                    if host.direction == Direction::Output && host.unit.is_none() {
+                        if let Err(err) = host.create_unit() {
+                            log::debug!("snd: stream {}: output warm-up: {err}", host.id);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| Error::UnexpectedAudioBackendError(e.to_string()))?;
         for selector in ROUTE_SELECTORS {
             let addr = property_address(selector, kAudioObjectPropertyScopeGlobal);
             // SAFETY: `inner` outlives the registration; Drop removes it first.
@@ -2625,6 +2659,7 @@ impl AudioBackend for CoreAudioBackend {
     }
 
     fn prepare(&self, stream_id: u32) -> Result<()> {
+        control_stage("the stream state lock");
         self.transition(stream_id, "prepare", PCMState::Prepare, PCMState::prepare)?;
         if let Some(capture) = &self.inner.capture[stream_id as usize] {
             self.inner.shared[stream_id as usize].running.store(false, Ordering::Release);
@@ -2642,10 +2677,15 @@ impl AudioBackend for CoreAudioBackend {
             );
             (fmt, buffer)
         };
+        // The playback pump holds this while it talks to the HAL (device switch, restart),
+        // and the warm-up while it creates the output unit.
+        control_stage("the playback stream lock (held by the audio pump or warm-up)");
         let mut host = self.inner.hosts[stream_id as usize].lock().unwrap();
         let host = &mut *host;
         self.trace(host, "PREPARE");
+        control_stage("AudioOutputUnitStop");
         host.stop_unit();
+        control_stage("flushing queued buffers");
         host.flush(&mut self.inner.streams.write().unwrap()[stream_id as usize]);
         host.guest_format = Some(fmt);
         if host.direction == Direction::Output {
@@ -2653,11 +2693,13 @@ impl AudioBackend for CoreAudioBackend {
             if host.format != Some(fmt) || host.unit.is_none() {
                 host.configure(fmt)?;
             } else {
+                control_stage("output latency query");
                 host.update_latency(); // the FIFO depends on the guest buffer
             }
             host.open_dump(fmt);
             // Run from PREPARE so START does not wait for the device; the callback plays
             // silence until then.
+            control_stage("AudioOutputUnitStart");
             host.start_unit()?;
         }
         self.trace(host, "PREPARE done");
