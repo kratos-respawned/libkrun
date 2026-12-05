@@ -56,6 +56,38 @@ struct InodeData {
     dev: i32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
+    owner: Mutex<Option<OwnerOverride>>,
+}
+
+/// The owner and mode last read from the override xattr, valid while the
+/// file's ctime stays the same: every write to an xattr moves ctime.
+struct OwnerOverride {
+    ctime: (i64, i64),
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: Option<u32>,
+}
+
+impl InodeData {
+    fn apply_owner(&self, path: &CString, st: &mut bindings::stat64) -> io::Result<()> {
+        let ctime = (st.st_ctime, st.st_ctime_nsec);
+        let mut owner = self.owner.lock().unwrap();
+        let (uid, gid, mode) = match &*owner {
+            Some(cached) if cached.ctime == ctime => (cached.uid, cached.gid, cached.mode),
+            _ => {
+                let (uid, gid, mode) = get_xattr_lstat(path, *st)?;
+                *owner = Some(OwnerOverride {
+                    ctime,
+                    uid,
+                    gid,
+                    mode,
+                });
+                (uid, gid, mode)
+            }
+        };
+        stat_xattr_common(st, uid, gid, mode)?;
+        Ok(())
+    }
 }
 
 enum InodeHandle {
@@ -933,6 +965,14 @@ impl PassthroughFs {
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
         let st = match ihandle {
+            InodeHandle::Path(c_path)
+                if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) =>
+            {
+                let mut st = lstat(ctx, self.cfg.semantics, &c_path, true)?;
+                let data = self.inodes.read().unwrap().get(&inode).cloned();
+                data.ok_or_else(ebadf)?.apply_owner(&c_path, &mut st)?;
+                st
+            }
             InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)?,
             InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
         };
@@ -1376,6 +1416,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
+                owner: Mutex::new(None),
             }),
         );
 
@@ -1433,7 +1474,8 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)?;
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        let mut st = lstat(&ctx, self.cfg.semantics, &c_path, complete)?;
 
         debug!(
             "lookup: inode={} path={}",
@@ -1456,35 +1498,40 @@ impl FileSystem for PassthroughFs {
         };
         let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
 
-        let inode = if let Some(data) = data {
+        let data = if let Some(data) = data {
             // Matches with the release store in `forget`.
             data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
+            data
         } else {
             // There is a possible race here where 2 threads end up adding the same file
             // into the inode list.  However, since each of those will get a unique Inode
             // value and unique file descriptors this shouldn't be that much of a problem.
             let inode = self.inode_alloc.next();
+            let data = Arc::new(InodeData {
+                inode,
+                ino: st.st_ino,
+                dev: st.st_dev,
+                refcount: AtomicU64::new(1),
+                unlinked_fd: AtomicI64::new(-1),
+                owner: Mutex::new(None),
+            });
             self.inodes.write().unwrap().insert(
                 inode,
                 InodeAltKey {
                     ino: st.st_ino,
                     dev: st.st_dev,
                 },
-                Arc::new(InodeData {
-                    inode,
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    refcount: AtomicU64::new(1),
-                    unlinked_fd: AtomicI64::new(-1),
-                }),
+                data.clone(),
             );
 
-            inode
+            data
         };
+        if complete {
+            data.apply_owner(&c_path, &mut st)?;
+        }
 
         Ok(Entry {
-            inode,
+            inode: data.inode,
             generation: 0,
             attr: st,
             attr_flags,
