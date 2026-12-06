@@ -57,6 +57,7 @@ struct InodeData {
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
     owner: Mutex<Option<OwnerOverride>>,
+    opened_mtime: Mutex<Option<(i64, i64)>>,
 }
 
 /// The owner and mode last read from the override xattr, valid while the
@@ -935,6 +936,19 @@ impl PassthroughFs {
         Ok(())
     }
 
+    fn unchanged_since_last_open(&self, ctx: &Context, inode: Inode, file: &RwLock<File>) -> bool {
+        let Some(data) = self.inodes.read().unwrap().get(&inode).cloned() else {
+            return false;
+        };
+        let fd = file.read().unwrap().as_raw_fd();
+        let Ok(st) = fstat(ctx, self.cfg.semantics, fd, true) else {
+            return false;
+        };
+        let mtime = (st.st_mtime, st.st_mtime_nsec);
+        let previous = data.opened_mtime.lock().unwrap().replace(mtime);
+        previous == Some(mtime)
+    }
+
     fn do_open(
         &self,
         ctx: &Context,
@@ -971,6 +985,7 @@ impl PassthroughFs {
             }
         }
 
+        let unchanged = self.unchanged_since_last_open(ctx, inode, &file);
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
@@ -985,7 +1000,9 @@ impl PassthroughFs {
             // We only set the direct I/O option on files.
             CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, !directory),
             CachePolicy::Always => {
-                opts |= OpenOptions::KEEP_CACHE;
+                // Within the attribute timeout the guest does not know yet that the
+                // Mac changed the file, so drop what it cached whenever mtime moved.
+                opts.set(OpenOptions::KEEP_CACHE, unchanged);
                 if directory {
                     opts |= OpenOptions::CACHE_DIR;
                 }
@@ -1034,6 +1051,7 @@ impl PassthroughFs {
                 refcount: AtomicU64::new(1),
                 unlinked_fd: AtomicI64::new(-1),
                 owner: Mutex::new(None),
+                opened_mtime: Mutex::new(None),
             });
             self.inodes
                 .write()
@@ -1512,6 +1530,7 @@ impl FileSystem for PassthroughFs {
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
                 owner: Mutex::new(None),
+                opened_mtime: Mutex::new(None),
             }),
         );
 
