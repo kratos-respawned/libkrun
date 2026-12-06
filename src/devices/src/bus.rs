@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::virtio::AsAny;
 
+/// Work a write hands back to run on the vCPU thread after the device lock is released.
+pub trait BusWriteAction: Send + Sync {
+    fn execute(&self);
+}
+
 /// Trait for devices that respond to reads or writes in an arbitrary address space.
 ///
 /// The device does not care where it exists in address space as each method is only given an offset
@@ -26,6 +31,16 @@ pub trait BusDevice: AsAny + Send {
     fn read(&mut self, vcpuid: u64, offset: u64, data: &mut [u8]) {}
     /// Writes at `offset` into this device
     fn write(&mut self, vcpuid: u64, offset: u64, data: &[u8]) {}
+    /// Handles a write, or returns work to finish before the guest resumes.
+    fn prepare_write(
+        &mut self,
+        vcpuid: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<Arc<dyn BusWriteAction>> {
+        self.write(vcpuid, offset, data);
+        None
+    }
     /// Triggers the `irq_mask` interrupt on this device
     fn interrupt(&self, irq_mask: u32) -> io::Result<()> {
         Ok(())
@@ -161,9 +176,13 @@ impl Bus {
     pub fn write(&self, vcpuid: u64, addr: u64, data: &[u8]) -> bool {
         if let Some((offset, dev)) = self.get_device(addr) {
             // OK to unwrap as lock() failing is a serious error condition and should panic.
-            dev.lock()
+            let action = dev
+                .lock()
                 .expect("Failed to acquire device lock")
-                .write(vcpuid, offset, data);
+                .prepare_write(vcpuid, offset, data);
+            if let Some(action) = action {
+                action.execute();
+            }
             true
         } else {
             false
