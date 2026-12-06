@@ -88,6 +88,35 @@ impl InodeData {
         stat_xattr_common(st, uid, gid, mode)?;
         Ok(())
     }
+
+    fn remember_owner(&self, st: &mut bindings::stat64, uid: u32, gid: u32, mode: u32) {
+        *self.owner.lock().unwrap() = Some(OwnerOverride {
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+            uid: Some(uid),
+            gid: Some(gid),
+            mode: Some(mode),
+        });
+        st.st_uid = uid;
+        st.st_gid = gid;
+        st.st_mode = mode as u16;
+    }
+
+    fn cached_ctime(&self) -> Option<(i64, i64)> {
+        self.owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|cached| cached.ctime)
+    }
+
+    // A write through this server moves ctime but leaves the xattr alone.
+    fn move_owner_ctime(&self, from: (i64, i64), to: (i64, i64)) {
+        if let Some(cached) = self.owner.lock().unwrap().as_mut() {
+            if cached.ctime == from {
+                cached.ctime = to;
+            }
+        }
+    }
 }
 
 enum InodeHandle {
@@ -287,6 +316,16 @@ fn get_xattr_lstat(
     buf.resize(res as usize, 0);
 
     get_xattr_common(&buf)
+}
+
+fn ctime_of(fd: RawFd) -> Option<(i64, i64)> {
+    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+    // Safe because the kernel only writes to `st` and we check the result.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    let st = unsafe { st.assume_init() };
+    Some((st.st_ctime, st.st_ctime_nsec))
 }
 
 fn is_valid_owner(owner: Option<(u32, u32)>) -> bool {
@@ -962,6 +1001,38 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
+    fn inode_for(&self, st: &bindings::stat64) -> Arc<InodeData> {
+        let altkey = InodeAltKey {
+            ino: st.st_ino,
+            dev: st.st_dev,
+        };
+        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+
+        if let Some(data) = data {
+            // Matches with the release store in `forget`.
+            data.refcount.fetch_add(1, Ordering::Acquire);
+            data
+        } else {
+            // There is a possible race here where 2 threads end up adding the same file
+            // into the inode list.  However, since each of those will get a unique Inode
+            // value and unique file descriptors this shouldn't be that much of a problem.
+            let inode = self.inode_alloc.next();
+            let data = Arc::new(InodeData {
+                inode,
+                ino: st.st_ino,
+                dev: st.st_dev,
+                refcount: AtomicU64::new(1),
+                unlinked_fd: AtomicI64::new(-1),
+                owner: Mutex::new(None),
+            });
+            self.inodes
+                .write()
+                .unwrap()
+                .insert(inode, altkey, data.clone());
+            data
+        }
+    }
+
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
         let st = match ihandle {
@@ -1492,40 +1563,7 @@ impl FileSystem for PassthroughFs {
             attr_flags |= fuse::ATTR_SUBMOUNT;
         }
 
-        let altkey = InodeAltKey {
-            ino: st.st_ino,
-            dev: st.st_dev,
-        };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let data = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            let data = Arc::new(InodeData {
-                inode,
-                ino: st.st_ino,
-                dev: st.st_dev,
-                refcount: AtomicU64::new(1),
-                unlinked_fd: AtomicI64::new(-1),
-                owner: Mutex::new(None),
-            });
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                },
-                data.clone(),
-            );
-
-            data
-        };
+        let data = self.inode_for(&st);
         if complete {
             data.apply_owner(&c_path, &mut st)?;
         }
@@ -1766,7 +1804,23 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd.
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
-        let entry = self.lookup(ctx, parent, name)?;
+        // The owner and mode were just written, so the entry needs no lookup.
+        let entry = if complete && is_valid_owner(Some((ctx.uid, ctx.gid))) {
+            let mut st = fstat(&ctx, self.cfg.semantics, fd, true)?;
+            let data = self.inode_for(&st);
+            let mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
+            data.remember_owner(&mut st, ctx.uid, ctx.gid, mode);
+            Entry {
+                inode: data.inode,
+                generation: 0,
+                attr: st,
+                attr_flags: 0,
+                attr_timeout: self.cfg.attr_timeout,
+                entry_timeout: self.cfg.entry_timeout,
+            }
+        } else {
+            self.lookup(ctx, parent, name)?
+        };
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -1843,7 +1897,17 @@ impl FileSystem for PassthroughFs {
         // This is safe because read_to uses pwritev64, so the underlying file descriptor
         // offset is not affected by this operation.
         let f = data.file.read().unwrap();
+        let inode_data = self.inodes.read().unwrap().get(&inode).cloned();
+        let before = ctime_of(f.as_raw_fd())
+            .filter(|ctime| inode_data.as_ref().and_then(|d| d.cached_ctime()) == Some(*ctime));
         let result = r.read_to(&f, size as usize, offset);
+        if let (Ok(_), false, Some(inode_data), Some(before)) =
+            (&result, kill_priv, &inode_data, before)
+        {
+            if let Some(after) = ctime_of(f.as_raw_fd()) {
+                inode_data.move_owner_ctime(before, after);
+            }
+        }
 
         // If write succeeded and kill_priv is set, clear security.capability and suid/sgid
         if result.is_ok() && kill_priv {
