@@ -24,7 +24,7 @@ use utils::worker_message::WorkerMessage;
 
 use crate::virtio::fs::filesystem::SecContext;
 
-use super::super::super::linux_errno::{linux_error, LINUX_ERANGE};
+use super::super::super::linux_errno::{linux_errno_raw, linux_error, LINUX_ERANGE};
 use super::super::bindings;
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
@@ -551,6 +551,16 @@ fn lstat(
     }
 }
 
+// The Mac removed the file behind an inode. ESTALE makes the guest look its
+// name up again, as it does for NFS, instead of failing with a stale answer.
+fn stale_if_gone(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        linux_error(io::Error::from_raw_os_error(libc::ESTALE))
+    } else {
+        error
+    }
+}
+
 fn istat(
     ctx: &Context,
     semantics: PermissionSemantics,
@@ -844,7 +854,7 @@ impl PassthroughFs {
             InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
         };
         if fd < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
+            return Err(stale_if_gone(linux_error(io::Error::last_os_error())));
         }
 
         // Safe because we just opened this fd.
@@ -1039,12 +1049,15 @@ impl PassthroughFs {
             InodeHandle::Path(c_path)
                 if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) =>
             {
-                let mut st = lstat(ctx, self.cfg.semantics, &c_path, true)?;
+                let mut st =
+                    lstat(ctx, self.cfg.semantics, &c_path, true).map_err(stale_if_gone)?;
                 let data = self.inodes.read().unwrap().get(&inode).cloned();
                 data.ok_or_else(ebadf)?.apply_owner(&c_path, &mut st)?;
                 st
             }
-            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)?,
+            InodeHandle::Path(c_path) => {
+                lstat(ctx, self.cfg.semantics, &c_path, false).map_err(stale_if_gone)?
+            }
             InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
         };
 
@@ -1941,9 +1954,27 @@ impl FileSystem for PassthroughFs {
         &self,
         ctx: Context,
         inode: Inode,
-        _handle: Option<Handle>,
+        handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
-        self.do_getattr(&ctx, inode)
+        match (self.do_getattr(&ctx, inode), handle) {
+            // The Mac removed or replaced the file while the guest still has it open.
+            (Err(e), Some(handle)) if e.raw_os_error() == Some(linux_errno_raw(libc::ESTALE)) => {
+                let data = self
+                    .handles
+                    .read()
+                    .unwrap()
+                    .get(&handle)
+                    .filter(|hd| hd.inode == inode)
+                    .cloned()
+                    .ok_or(e)?;
+                let fd = data.file.read().unwrap().as_raw_fd();
+                Ok((
+                    fstat(&ctx, self.cfg.semantics, fd, false)?,
+                    self.cfg.attr_timeout,
+                ))
+            }
+            (result, _) => result,
+        }
     }
 
     fn setattr(
