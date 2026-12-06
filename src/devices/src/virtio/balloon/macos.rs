@@ -167,7 +167,7 @@ fn reclaim(
 
 /// Smaller or unaligned reports are only madvise()d, so that the guest can't make the VMM split
 /// the stage-2 mapping of its RAM into small pieces, and because the VMM only replaces whole
-/// blocks. Linux reports 2 MiB blocks by default.
+/// blocks. Linux reports 2 MiB blocks unless told a smaller order, such as 7 for these.
 fn reclaimable(addr: GuestAddress, len: usize) -> bool {
     let len = len as u64;
     len != 0 && addr.0.is_multiple_of(RECLAIM_BLOCK_SIZE) && len.is_multiple_of(RECLAIM_BLOCK_SIZE)
