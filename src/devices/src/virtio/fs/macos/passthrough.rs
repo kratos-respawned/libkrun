@@ -116,23 +116,6 @@ impl InodeData {
         st.st_gid = gid;
         st.st_mode = mode as u16;
     }
-
-    fn cached_ctime(&self) -> Option<(i64, i64)> {
-        self.owner
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|cached| cached.ctime)
-    }
-
-    // A write through this server moves ctime but leaves the xattr alone.
-    fn move_owner_ctime(&self, from: (i64, i64), to: (i64, i64)) {
-        if let Some(cached) = self.owner.lock().unwrap().as_mut() {
-            if cached.ctime == from {
-                cached.ctime = to;
-            }
-        }
-    }
 }
 
 enum InodeHandle {
@@ -356,16 +339,6 @@ fn get_xattr_lstat(
     buf.resize(res as usize, 0);
 
     get_xattr_common(&buf)
-}
-
-fn ctime_of(fd: RawFd) -> Option<(i64, i64)> {
-    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
-    // Safe because the kernel only writes to `st` and we check the result.
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
-        return None;
-    }
-    let st = unsafe { st.assume_init() };
-    Some((st.st_ctime, st.st_ctime_nsec))
 }
 
 fn is_valid_owner(owner: Option<(u32, u32)>) -> bool {
@@ -2096,17 +2069,7 @@ impl FileSystem for PassthroughFs {
         // This is safe because read_to uses pwritev64, so the underlying file descriptor
         // offset is not affected by this operation.
         let f = data.file.read().unwrap();
-        let inode_data = self.inodes.read().unwrap().get(&inode).cloned();
-        let before = ctime_of(f.as_raw_fd())
-            .filter(|ctime| inode_data.as_ref().and_then(|d| d.cached_ctime()) == Some(*ctime));
         let result = r.read_to(&f, size as usize, offset);
-        if let (Ok(_), false, Some(inode_data), Some(before)) =
-            (&result, kill_priv, &inode_data, before)
-        {
-            if let Some(after) = ctime_of(f.as_raw_fd()) {
-                inode_data.move_owner_ctime(before, after);
-            }
-        }
 
         // If write succeeded and kill_priv is set, clear security.capability and suid/sgid
         if result.is_ok() && kill_priv {
