@@ -65,6 +65,7 @@ pub enum SyncMode {
     Relaxed,
     #[default]
     Full,
+    Barrier,
 }
 
 impl TryFrom<u32> for SyncMode {
@@ -75,6 +76,7 @@ impl TryFrom<u32> for SyncMode {
             0 => Ok(SyncMode::None),
             1 => Ok(SyncMode::Relaxed),
             2 => Ok(SyncMode::Full),
+            3 => Ok(SyncMode::Barrier),
             _ => {
                 // Do not continue if the user cannot specify a valid sync mode
                 Err(())

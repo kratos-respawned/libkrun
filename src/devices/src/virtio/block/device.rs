@@ -13,6 +13,8 @@ use std::io::{self, Write};
 use std::os::linux::fs::MetadataExt;
 #[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::result;
 use std::sync::{Arc, Mutex};
@@ -71,6 +73,8 @@ pub(crate) struct DiskProperties {
     pub(crate) file: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
     nsectors: u64,
     image_id: Vec<u8>,
+    /// The image file, when flushes end in F_BARRIERFSYNC instead of the format's sync.
+    barrier_file: Option<Arc<File>>,
 }
 
 impl DiskProperties {
@@ -78,6 +82,7 @@ impl DiskProperties {
         disk_image: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
         disk_image_id: Vec<u8>,
         cache_type: CacheType,
+        barrier_file: Option<Arc<File>>,
     ) -> io::Result<Self> {
         let disk_size = disk_image.lock().unwrap().size();
 
@@ -95,7 +100,19 @@ impl DiskProperties {
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id: disk_image_id,
             file: disk_image,
+            barrier_file,
         })
+    }
+
+    /// Writes out the format's buffers, then makes everything written so far durable.
+    pub fn sync(&self) -> io::Result<()> {
+        let file = self.file.lock().unwrap();
+        file.flush()?;
+        match &self.barrier_file {
+            #[cfg(target_os = "macos")]
+            Some(image) => barrier_fsync(image),
+            _ => file.sync(),
+        }
     }
 
     pub fn nsectors(&self) -> u64 {
@@ -154,12 +171,7 @@ impl Drop for DiskProperties {
     fn drop(&mut self) {
         match self.cache_type {
             CacheType::Writeback => {
-                // flush() first to force any cached data out.
-                if self.file.lock().unwrap().flush().is_err() {
-                    error!("Failed to flush block data on drop.");
-                }
-                // Sync data out to physical media on host.
-                if self.file.lock().unwrap().sync().is_err() {
+                if self.sync().is_err() {
                     error!("Failed to sync block data on drop.")
                 }
             }
@@ -167,6 +179,22 @@ impl Drop for DiskProperties {
                 // This is a noop.
             }
         };
+    }
+}
+
+/// fsync() that also keeps the drive from writing anything that follows ahead of what came before,
+/// without the drive cache flush of F_FULLFSYNC.
+#[cfg(target_os = "macos")]
+fn barrier_fsync(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: the descriptor stays open for as long as `file` lives.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -217,6 +245,7 @@ pub struct Block {
     cache_type: CacheType,
     disk_image: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
     disk_image_id: Vec<u8>,
+    barrier_file: Option<Arc<File>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
 
@@ -254,6 +283,8 @@ impl Block {
             .open(PathBuf::from(&disk_image_path))?;
 
         let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
+        let barrier_file = (cfg!(target_os = "macos") && sync_mode == SyncMode::Barrier)
+            .then(|| Arc::new(disk_image));
 
         let file_opts = StorageOpenOptions::new()
             .write(!is_disk_read_only)
@@ -293,8 +324,12 @@ impl Block {
 
         let disk_image = Arc::new(Mutex::new(disk_image));
 
-        let disk_properties =
-            DiskProperties::new(disk_image.clone(), disk_image_id.clone(), cache_type)?;
+        let disk_properties = DiskProperties::new(
+            disk_image.clone(),
+            disk_image_id.clone(),
+            cache_type,
+            barrier_file.clone(),
+        )?;
 
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
             | (1u64 << VIRTIO_BLK_F_SEG_MAX)
@@ -332,6 +367,7 @@ impl Block {
             cache_type,
             disk_image,
             disk_image_id,
+            barrier_file,
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
@@ -424,6 +460,7 @@ impl VirtioDevice for Block {
                 Arc::clone(&self.disk_image),
                 self.disk_image_id.clone(),
                 self.cache_type,
+                self.barrier_file.clone(),
             )
             .map_err(|_| ActivateError::BadActivate)?,
         };
