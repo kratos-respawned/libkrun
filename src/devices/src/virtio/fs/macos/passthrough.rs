@@ -63,6 +63,7 @@ struct InodeData {
     unlinked_fd: AtomicI64,
     owner: Mutex<Option<OwnerOverride>>,
     opened_mtime: Mutex<Option<(i64, i64)>>,
+    written_mtime: Mutex<Option<(i64, i64)>>,
     entry_group: Mutex<Option<EntryGroup>>,
 }
 
@@ -114,6 +115,26 @@ impl InodeData {
             mode: None,
         });
         let _ = stat_xattr_common(st, None, None, None);
+    }
+
+    // A write moves mtime and ctime. Both are read right after it, so the guest keeps the pages
+    // it wrote and the owner it knew for as long as nothing else touches the file. A change a Mac
+    // program makes between the write and this fstat() is taken for the guest's own until the
+    // file's times move again; tugd reports every such change to the guest as well.
+    fn wrote(&self, fd: RawFd) {
+        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+            return;
+        }
+        let st = unsafe { st.assume_init() };
+        *self.written_mtime.lock().unwrap() = Some((st.st_mtime, st.st_mtime_nsec));
+        if let Some(owner) = self.owner.lock().unwrap().as_mut() {
+            owner.ctime = (st.st_ctime, st.st_ctime_nsec);
+        }
+    }
+
+    fn holds_guest_write(&self, st: &bindings::stat64) -> bool {
+        *self.written_mtime.lock().unwrap() == Some((st.st_mtime, st.st_mtime_nsec))
     }
 
     fn remember_owner(&self, st: &mut bindings::stat64, uid: u32, gid: u32, mode: u32) {
@@ -224,6 +245,7 @@ impl DirStream {
 
 struct HandleData {
     inode: Inode,
+    node: Arc<InodeData>,
     file: RwLock<File>,
     dirstream: Mutex<DirStream>,
 }
@@ -1043,17 +1065,14 @@ impl PassthroughFs {
         Ok(())
     }
 
-    fn unchanged_since_last_open(&self, ctx: &Context, inode: Inode, file: &RwLock<File>) -> bool {
-        let Some(data) = self.inodes.read().unwrap().get(&inode).cloned() else {
-            return false;
-        };
+    fn unchanged_for_guest(&self, ctx: &Context, node: &InodeData, file: &RwLock<File>) -> bool {
         let fd = file.read().unwrap().as_raw_fd();
         let Ok(st) = fstat(ctx, self.cfg.semantics, fd, true) else {
             return false;
         };
         let mtime = (st.st_mtime, st.st_mtime_nsec);
-        let previous = data.opened_mtime.lock().unwrap().replace(mtime);
-        previous == Some(mtime)
+        let previous = node.opened_mtime.lock().unwrap().replace(mtime);
+        previous == Some(mtime) || node.holds_guest_write(&st)
     }
 
     fn do_open(
@@ -1092,10 +1111,13 @@ impl PassthroughFs {
             }
         }
 
-        let unchanged = self.unchanged_since_last_open(ctx, inode, &file);
+        let node = self.inodes.read().unwrap().get(&inode).cloned();
+        let node = node.ok_or_else(ebadf)?;
+        let unchanged = self.unchanged_for_guest(ctx, &node, &file);
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
+            node,
             file,
             dirstream: Mutex::new(DirStream::new()),
         };
@@ -1108,7 +1130,8 @@ impl PassthroughFs {
             CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, !directory),
             CachePolicy::Always => {
                 // Within the attribute timeout the guest does not know yet that the
-                // Mac changed the file, so drop what it cached whenever mtime moved.
+                // Mac changed the file, so drop what it cached whenever mtime moved
+                // for another reason than the guest's own write.
                 opts.set(OpenOptions::KEEP_CACHE, unchanged);
                 if directory {
                     opts |= OpenOptions::CACHE_DIR;
@@ -1168,6 +1191,7 @@ impl PassthroughFs {
             unlinked_fd: AtomicI64::new(-1),
             owner: Mutex::new(None),
             opened_mtime: Mutex::new(None),
+            written_mtime: Mutex::new(None),
             entry_group: Mutex::new(None),
         });
         inodes.insert(inode, altkey, data.clone());
@@ -1666,6 +1690,7 @@ impl FileSystem for PassthroughFs {
                 unlinked_fd: AtomicI64::new(-1),
                 owner: Mutex::new(None),
                 opened_mtime: Mutex::new(None),
+            written_mtime: Mutex::new(None),
                 entry_group: Mutex::new(None),
             }),
         );
@@ -1743,6 +1768,9 @@ impl FileSystem for PassthroughFs {
         }
 
         let data = self.inode_for(&st);
+        if data.holds_guest_write(&st) {
+            attr_flags |= fuse::ATTR_OWN_WRITE;
+        }
         if complete {
             data.apply_owner(&InodeHandle::Path(c_path), &mut st)?;
         }
@@ -2036,7 +2064,7 @@ impl FileSystem for PassthroughFs {
 
         // The owner and mode were just written, so the entry needs no lookup.
         let plain = !keeps_group && wanted & 0o600 == 0o600;
-        let entry = if created && complete && (plain || keeps_group && is_valid_owner(Some((ctx.uid, gid)))) {
+        let (entry, node) = if created && complete && (plain || keeps_group && is_valid_owner(Some((ctx.uid, gid)))) {
             let mut st = match as_asked {
                 Some(st) => st,
                 None => fstat(&ctx, self.cfg.semantics, fd, true)?,
@@ -2048,21 +2076,25 @@ impl FileSystem for PassthroughFs {
             } else {
                 data.remember_no_override(&mut st);
             }
-            Entry {
+            let entry = Entry {
                 inode: data.inode,
                 generation: 0,
                 attr: st,
                 attr_flags: 0,
                 attr_timeout: self.cfg.attr_timeout,
                 entry_timeout: self.cfg.entry_timeout,
-            }
+            };
+            (entry, data)
         } else {
-            self.lookup(ctx, parent, name)?
+            let entry = self.lookup(ctx, parent, name)?;
+            let node = self.inodes.read().unwrap().get(&entry.inode).cloned();
+            (entry, node.ok_or_else(ebadf)?)
         };
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode: entry.inode,
+            node,
             file,
             dirstream: Mutex::new(DirStream::new()),
         };
@@ -2136,6 +2168,9 @@ impl FileSystem for PassthroughFs {
         // offset is not affected by this operation.
         let f = data.file.read().unwrap();
         let result = r.read_to(&f, size as usize, offset);
+        if result.is_ok() {
+            data.node.wrote(f.as_raw_fd());
+        }
 
         // If write succeeded and kill_priv is set, clear security.capability and suid/sgid
         if result.is_ok() && kill_priv {
@@ -2184,6 +2219,14 @@ impl FileSystem for PassthroughFs {
                 Ok((st, self.cfg.attr_timeout))
             }
             None => self.do_getattr(&ctx, inode),
+        }
+    }
+
+    fn attr_flags(&self, inode: Inode, attr: &bindings::stat64) -> u32 {
+        let node = self.inodes.read().unwrap().get(&inode).cloned();
+        match node {
+            Some(node) if node.holds_guest_write(attr) => fuse::ATTR_OWN_WRITE,
+            _ => 0,
         }
     }
 
