@@ -64,6 +64,7 @@ struct InodeData {
     owner: Mutex<Option<OwnerOverride>>,
     opened_mtime: Mutex<Option<(i64, i64)>>,
     written_mtime: Mutex<Option<(i64, i64)>>,
+    entries_changed: AtomicBool,
     entry_group: Mutex<Option<EntryGroup>>,
 }
 
@@ -86,9 +87,14 @@ struct OwnerOverride {
 impl InodeData {
     fn apply_owner(&self, file: &InodeHandle, st: &mut bindings::stat64) -> io::Result<()> {
         let ctime = (st.st_ctime, st.st_ctime_nsec);
+        // An entry the guest added or removed moved this directory's ctime, not its owner.
+        let by_guest = self.entries_changed.swap(false, Ordering::AcqRel);
         let mut owner = self.owner.lock().unwrap();
-        let (uid, gid, mode) = match &*owner {
-            Some(cached) if cached.ctime == ctime => (cached.uid, cached.gid, cached.mode),
+        let (uid, gid, mode) = match owner.as_mut() {
+            Some(cached) if cached.ctime == ctime || by_guest => {
+                cached.ctime = ctime;
+                (cached.uid, cached.gid, cached.mode)
+            }
             _ => {
                 let (uid, gid, mode) = match file {
                     InodeHandle::Fd(fd) => get_xattr_fstat(*fd, *st)?,
@@ -1179,6 +1185,12 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
+    fn entries_changed(&self, directory: Inode) {
+        if let Some(data) = self.inodes.read().unwrap().get(&directory) {
+            data.entries_changed.store(true, Ordering::Release);
+        }
+    }
+
     fn inode_for(&self, st: &bindings::stat64) -> Arc<InodeData> {
         let altkey = InodeAltKey {
             ino: st.st_ino,
@@ -1211,6 +1223,7 @@ impl PassthroughFs {
             owner: Mutex::new(None),
             opened_mtime: Mutex::new(None),
             written_mtime: Mutex::new(None),
+            entries_changed: AtomicBool::new(false),
             entry_group: Mutex::new(None),
         });
         inodes.insert(inode, altkey, data.clone());
@@ -1348,6 +1361,7 @@ impl PassthroughFs {
         }
 
         if res == 0 {
+            self.entries_changed(parent);
             if let Some(unlinked_fd) = unlinked_fd {
                 match self.store_unlinked_fd(&ctx, unlinked_fd) {
                     // The tracked inode took ownership of the fd.
@@ -1710,6 +1724,7 @@ impl FileSystem for PassthroughFs {
                 owner: Mutex::new(None),
                 opened_mtime: Mutex::new(None),
             written_mtime: Mutex::new(None),
+            entries_changed: AtomicBool::new(false),
                 entry_group: Mutex::new(None),
             }),
         );
@@ -1865,6 +1880,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
         if res == 0 {
+            self.entries_changed(parent);
             let ihandle = InodeHandle::Path(c_path);
             // Set security context
             if let Some(secctx) = extensions.secctx {
@@ -2037,6 +2053,9 @@ impl FileSystem for PassthroughFs {
         }
         if fd < 0 {
             return Err(linux_error(io::Error::last_os_error()));
+        }
+        if created {
+            self.entries_changed(parent);
         }
         let ihandle = InodeHandle::Fd(fd);
 
@@ -2493,6 +2512,8 @@ impl FileSystem for PassthroughFs {
 
         let res = unsafe { libc::renamex_np(old_cpath.as_ptr(), new_cpath.as_ptr(), mflags) };
         if res == 0 {
+            self.entries_changed(olddir);
+            self.entries_changed(newdir);
             // If the rename overwrote a tracked inode, hand its preserved fd to
             // the inode store so later ops resolve by fd, not the vanished path.
             // `store_unlinked_fd` takes ownership only when that inode is
@@ -2587,6 +2608,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
+            self.entries_changed(newparent);
             self.lookup(ctx, newparent, newname)
         } else {
             Err(linux_error(io::Error::last_os_error()))
@@ -2606,6 +2628,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
         if res == 0 {
+            self.entries_changed(parent);
             let ihandle = InodeHandle::Path(c_path);
 
             // Set security context
