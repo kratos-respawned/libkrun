@@ -1108,7 +1108,8 @@ pub fn build_microvm(
 
     #[cfg(feature = "snd")]
     if vm_resources.snd_device {
-        attach_snd_device(&mut vmm, intc.clone())?;
+        let control = vm_resources.snd_control.clone().unwrap_or_default();
+        attach_snd_device(&mut vmm, intc.clone(), control)?;
     }
 
     if let Some(s) = &vm_resources.kernel_cmdline.epilog {
@@ -2434,10 +2435,14 @@ fn attach_input_devices(
 }
 
 #[cfg(feature = "snd")]
-fn attach_snd_device(vmm: &mut Vmm, intc: IrqChip) -> std::result::Result<(), StartMicrovmError> {
+fn attach_snd_device(
+    vmm: &mut Vmm,
+    intc: IrqChip,
+    control: Arc<devices::virtio::SndControl>,
+) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
-    let snd = Arc::new(Mutex::new(devices::virtio::Snd::new().unwrap()));
+    let snd = Arc::new(Mutex::new(devices::virtio::Snd::new(control).unwrap()));
     let id = String::from(snd.lock().unwrap().id());
 
     // The device mutex mustn't be locked here otherwise it will deadlock.

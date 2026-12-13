@@ -181,6 +181,9 @@ pub struct VmResources {
     #[cfg(feature = "snd")]
     /// Enable the virtio-snd device.
     pub snd_device: bool,
+    /// Runtime audio settings (krun_snd_set_*), shared with the virtio-snd backend.
+    #[cfg(feature = "snd")]
+    pub snd_control: Option<Arc<devices::virtio::SndControl>>,
     /// File to send console output.
     pub console_output: Option<PathBuf>,
     /// SMBIOS OEM Strings
@@ -451,6 +454,8 @@ mod tests {
             input_backends: Vec::new(),
             #[cfg(feature = "snd")]
             snd_device: false,
+            #[cfg(feature = "snd")]
+            snd_control: None,
             console_output: None,
             smbios_oem_strings: None,
             nested_enabled: false,

@@ -838,6 +838,52 @@ int krun_add_input_device_fd(uint32_t ctx_id, int input_fd);
  */
 int32_t krun_set_snd_device(uint32_t ctx_id, bool enable);
 
+/*
+ * Runtime audio controls of the virtio-snd device (macOS CoreAudio backend). Callable from any
+ * thread, before krun_start_enter (applied when the device starts) or while the VM runs.
+ * They return:
+ *   0         on success;
+ *   -ENODEV   no such context, the context has no virtio-snd device (krun_set_snd_device), or
+ *             (krun_snd_set_output_device) no CoreAudio output device with that UID;
+ *   -EINVAL   an argument is out of range;
+ *   -ENOTSUP  libkrun was built without SND=1, or the backend has no such control (Linux).
+ */
+
+/**
+ * Selects the host output device of the guest's playback stream.
+ *
+ * Arguments:
+ *  "ctx_id"               - the configuration context ID.
+ *  "coreaudio_device_uid" - the device's kAudioDevicePropertyDeviceUID (UTF-8), or NULL for the
+ *                           system default output device, which is followed when the user changes
+ *                           it (the default). A running guest stream keeps running: the output
+ *                           unit is restarted on the new device (a short gap, no guest xrun).
+ *                           If a selected device goes away, playback falls back to the system
+ *                           default until it returns.
+ */
+int32_t krun_snd_set_output_device(uint32_t ctx_id, const char *coreaudio_device_uid);
+
+/**
+ * Sets the host-side playback gain, applied on top of the guest's own volume.
+ *
+ * Arguments:
+ *  "ctx_id" - the configuration context ID.
+ *  "gain"   - linear gain 0.0 .. 1.0 (default 1.0).
+ *  "mute"   - true silences playback (the guest stream keeps running).
+ */
+int32_t krun_snd_set_volume(uint32_t ctx_id, float gain, bool mute);
+
+/**
+ * Sets the playback buffer the host keeps on top of what the guest queues (default 40 ms).
+ * Smaller = lower latency but crackles if the guest is starved of CPU; larger = more robust.
+ * The guest is told the total delay (latency_bytes), so A/V sync stays correct either way.
+ *
+ * Arguments:
+ *  "ctx_id" - the configuration context ID.
+ *  "ms"     - 0 .. 200.
+ */
+int32_t krun_snd_set_buffer_ms(uint32_t ctx_id, uint32_t ms);
+
 /**
  * Configures a map of rlimits to be set in the guest before starting the isolated binary.
  *
