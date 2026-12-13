@@ -24,7 +24,7 @@ use utils::worker_message::WorkerMessage;
 
 use crate::virtio::fs::filesystem::SecContext;
 
-use super::super::super::linux_errno::{linux_errno_raw, linux_error, LINUX_ERANGE};
+use super::super::super::linux_errno::{linux_error, LINUX_ERANGE};
 use super::super::bindings;
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
@@ -83,13 +83,16 @@ struct OwnerOverride {
 }
 
 impl InodeData {
-    fn apply_owner(&self, path: &CString, st: &mut bindings::stat64) -> io::Result<()> {
+    fn apply_owner(&self, file: &InodeHandle, st: &mut bindings::stat64) -> io::Result<()> {
         let ctime = (st.st_ctime, st.st_ctime_nsec);
         let mut owner = self.owner.lock().unwrap();
         let (uid, gid, mode) = match &*owner {
             Some(cached) if cached.ctime == ctime => (cached.uid, cached.gid, cached.mode),
             _ => {
-                let (uid, gid, mode) = get_xattr_lstat(path, *st)?;
+                let (uid, gid, mode) = match file {
+                    InodeHandle::Fd(fd) => get_xattr_fstat(*fd, *st)?,
+                    InodeHandle::Path(path) => get_xattr_lstat(path, *st)?,
+                };
                 *owner = Some(OwnerOverride {
                     ctime,
                     uid,
@@ -1162,23 +1165,26 @@ impl PassthroughFs {
         data
     }
 
+    fn stat_with_owner(
+        &self,
+        ctx: &Context,
+        inode: Inode,
+        file: &InodeHandle,
+    ) -> io::Result<bindings::stat64> {
+        if !matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
+            return istat(ctx, self.cfg.semantics, file, false);
+        }
+        let mut st = istat(ctx, self.cfg.semantics, file, true)?;
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        data.ok_or_else(ebadf)?.apply_owner(file, &mut st)?;
+        Ok(st)
+    }
+
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
-        let st = match ihandle {
-            InodeHandle::Path(c_path)
-                if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) =>
-            {
-                let mut st =
-                    lstat(ctx, self.cfg.semantics, &c_path, true).map_err(stale_if_gone)?;
-                let data = self.inodes.read().unwrap().get(&inode).cloned();
-                data.ok_or_else(ebadf)?.apply_owner(&c_path, &mut st)?;
-                st
-            }
-            InodeHandle::Path(c_path) => {
-                lstat(ctx, self.cfg.semantics, &c_path, false).map_err(stale_if_gone)?
-            }
-            InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
-        };
+        let st = self
+            .stat_with_owner(ctx, inode, &ihandle)
+            .map_err(stale_if_gone)?;
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -1729,7 +1735,7 @@ impl FileSystem for PassthroughFs {
 
         let data = self.inode_for(&st);
         if complete {
-            data.apply_owner(&c_path, &mut st)?;
+            data.apply_owner(&InodeHandle::Path(c_path), &mut st)?;
         }
 
         Ok(Entry {
@@ -2156,24 +2162,19 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
-        match (self.do_getattr(&ctx, inode), handle) {
-            // The Mac removed or replaced the file while the guest still has it open.
-            (Err(e), Some(handle)) if e.raw_os_error() == Some(linux_errno_raw(libc::ESTALE)) => {
-                let data = self
-                    .handles
-                    .read()
-                    .unwrap()
-                    .get(&handle)
-                    .filter(|hd| hd.inode == inode)
-                    .cloned()
-                    .ok_or(e)?;
+        let open_file = handle.and_then(|handle| {
+            let handles = self.handles.read().unwrap();
+            handles.get(&handle).filter(|hd| hd.inode == inode).cloned()
+        });
+        // An open file answers for itself: no path to resolve, and it is still there after
+        // the Mac removed or replaced its name.
+        match open_file {
+            Some(data) => {
                 let fd = data.file.read().unwrap().as_raw_fd();
-                Ok((
-                    fstat(&ctx, self.cfg.semantics, fd, false)?,
-                    self.cfg.attr_timeout,
-                ))
+                let st = self.stat_with_owner(&ctx, inode, &InodeHandle::Fd(fd))?;
+                Ok((st, self.cfg.attr_timeout))
             }
-            (result, _) => result,
+            None => self.do_getattr(&ctx, inode),
         }
     }
 
