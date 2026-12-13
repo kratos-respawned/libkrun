@@ -945,6 +945,7 @@ mod tests {
             exit_evt,
             vcpu_list,
             false,
+            Arc::new(VmPause::new(1)),
         )
         .unwrap();
         (vcpu, gm)
@@ -996,6 +997,7 @@ mod tests {
             EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             vcpu_list,
             false,
+            Arc::new(VmPause::new(2)),
         )
         .unwrap();
         assert!(vcpu.configure_aarch64(&mem_info).is_ok());
@@ -1010,6 +1012,7 @@ mod tests {
             EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             vcpu_list,
             false,
+            Arc::new(VmPause::new(1)),
         )
         .unwrap();
         assert!(vcpu.configure_aarch64(&mem_info).is_ok());
