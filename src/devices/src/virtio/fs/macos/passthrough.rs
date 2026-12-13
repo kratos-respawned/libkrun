@@ -15,7 +15,7 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Sender};
@@ -35,6 +35,11 @@ use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
+
+/// The owner reported for the Mac user's own files: the guest treats them as
+/// belonging to whichever process accesses them.
+const ACCESSOR_ID: u32 = u32::MAX - 1;
+static MAC_USER: LazyLock<u32> = LazyLock::new(|| unsafe { libc::geteuid() });
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
 
 const MACOS_XATTR_PREFIX: &[u8] = b"com.apple.";
@@ -88,6 +93,16 @@ impl InodeData {
         };
         stat_xattr_common(st, uid, gid, mode)?;
         Ok(())
+    }
+
+    fn remember_no_override(&self, st: &mut bindings::stat64) {
+        *self.owner.lock().unwrap() = Some(OwnerOverride {
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+            uid: None,
+            gid: None,
+            mode: None,
+        });
+        let _ = stat_xattr_common(st, None, None, None);
     }
 
     fn remember_owner(&self, st: &mut bindings::stat64, uid: u32, gid: u32, mode: u32) {
@@ -348,7 +363,10 @@ fn set_xattr_stat(
     owner: Option<(u32, u32)>,
     mode: Option<u32>,
 ) -> io::Result<()> {
-    let st = st.unwrap_or(istat(ctx, PermissionSemantics::LinuxComplete, file, true)?);
+    let st = match st {
+        Some(st) => st,
+        None => istat(ctx, PermissionSemantics::LinuxComplete, file, true)?,
+    };
     let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         libc::XATTR_NOFOLLOW
     } else {
@@ -447,6 +465,73 @@ fn set_host_stat(
     Ok(())
 }
 
+// The Mac user's files keep their mode on the Mac, and a chown of them is
+// accepted without being kept: their owner is whoever accesses them. Files
+// with an owner in the override xattr keep using it.
+fn set_complete_stat(
+    ctx: &Context,
+    file: &InodeHandle,
+    st: Option<bindings::stat64>,
+    owner: Option<(u32, u32)>,
+    mode: Option<u32>,
+) -> io::Result<()> {
+    let st = match st {
+        Some(st) => st,
+        None => istat(ctx, PermissionSemantics::LinuxComplete, file, true)?,
+    };
+    let macs = st.st_uid == *MAC_USER || st.st_uid == ACCESSOR_ID;
+    let (uid, gid, recorded_mode) = match file {
+        InodeHandle::Fd(fd) => get_xattr_fstat(*fd, st)?,
+        InodeHandle::Path(c_path) => get_xattr_lstat(c_path, st)?,
+    };
+    if uid.is_some() || gid.is_some() || !macs {
+        return set_xattr_stat(ctx, file, Some(st), owner, mode);
+    }
+    match mode {
+        Some(mode) if st.st_mode & libc::S_IFMT != libc::S_IFLNK => {
+            let directory = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            set_mac_mode(ctx, file, st, directory, mode & 0o7777, recorded_mode.is_some())
+        }
+        _ => Ok(()),
+    }
+}
+
+// The Mac user needs the owner's bits to do what a container's root may do
+// regardless of the mode, so a mode without them is kept in the xattr instead.
+fn set_mac_mode(
+    ctx: &Context,
+    file: &InodeHandle,
+    st: bindings::stat64,
+    directory: bool,
+    mode: u32,
+    recorded: bool,
+) -> io::Result<()> {
+    let owner_bits = if directory { 0o700 } else { 0o600 };
+    set_host_stat(file, None, Some(mode | owner_bits))?;
+    if mode & owner_bits != owner_bits {
+        set_xattr_stat(ctx, file, Some(st), None, Some(mode))
+    } else if recorded {
+        remove_override(file)
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_override(file: &InodeHandle) -> io::Result<()> {
+    let res = match file {
+        InodeHandle::Path(path) => unsafe {
+            libc::removexattr(path.as_ptr(), XATTR_KEY.as_ptr() as *const i8, 0)
+        },
+        InodeHandle::Fd(fd) => unsafe {
+            libc::fremovexattr(*fd, XATTR_KEY.as_ptr() as *const i8, 0)
+        },
+    };
+    if res < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR) {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 fn set_stat(
     ctx: &Context,
     semantics: PermissionSemantics,
@@ -456,7 +541,7 @@ fn set_stat(
     mode: Option<u32>,
 ) -> io::Result<()> {
     match semantics {
-        PermissionSemantics::LinuxComplete => set_xattr_stat(ctx, file, st, owner, mode),
+        PermissionSemantics::LinuxComplete => set_complete_stat(ctx, file, st, owner, mode),
         PermissionSemantics::LinuxSimplified => set_host_stat(file, owner, mode),
     }
 }
@@ -467,11 +552,16 @@ fn stat_xattr_common(
     gid: Option<u32>,
     mode: Option<u32>,
 ) -> io::Result<bindings::stat64> {
-    if let Some(uid) = uid {
-        st.st_uid = uid;
+    let macs = st.st_uid == *MAC_USER;
+    match uid {
+        Some(uid) => st.st_uid = uid,
+        None if macs => st.st_uid = ACCESSOR_ID,
+        None => {}
     }
-    if let Some(gid) = gid {
-        st.st_gid = gid;
+    match gid {
+        Some(gid) => st.st_gid = gid,
+        None if macs => st.st_gid = ACCESSOR_ID,
+        None => {}
     }
     if let Some(mode) = mode {
         if mode as u16 & libc::S_IFMT == 0 {
@@ -1211,7 +1301,10 @@ impl PassthroughFs {
         extensions: Extensions,
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
-        let (gid, _) = self.group_for_new_entry(&ctx, parent)?;
+        let gid = match self.group_for_new_entry(&ctx, parent)? {
+            (ACCESSOR_ID, _) => ctx.gid,
+            (gid, _) => gid,
+        };
 
         let fd = unsafe {
             libc::open(
@@ -1668,16 +1761,19 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
 
-        let (host_mode, complete) = match self.cfg.semantics {
-            PermissionSemantics::LinuxComplete => (0o700, true),
-            PermissionSemantics::LinuxSimplified => ((mode & !umask) as u16, false),
-        };
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
         let (gid, inherit) = if complete {
             self.group_for_new_entry(&ctx, parent)?
         } else {
             (ctx.gid, false)
         };
         let setgid = if inherit { libc::S_ISGID as u32 } else { 0 };
+        let keeps_group = complete && inherit && gid != ACCESSOR_ID;
+        let host_mode = if keeps_group {
+            0o700
+        } else {
+            ((mode & !umask | 0o700) & 0o777) as u16
+        };
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
@@ -1688,15 +1784,17 @@ impl FileSystem for PassthroughFs {
                 set_secctx(&ihandle, secctx, false)?
             };
 
-            if complete {
-                set_stat(
+            if keeps_group {
+                set_xattr_stat(
                     &ctx,
-                    self.cfg.semantics,
                     &ihandle,
                     None,
                     Some((ctx.uid, gid)),
                     Some(mode & !umask | setgid),
                 )?;
+            } else if complete {
+                let st = istat(&ctx, self.cfg.semantics, &ihandle, true)?;
+                set_mac_mode(&ctx, &ihandle, st, true, (mode & !umask | setgid) & 0o7777, false)?;
             }
             self.lookup(ctx, parent, name)
         } else {
@@ -1800,50 +1898,65 @@ impl FileSystem for PassthroughFs {
         let c_path = self.name_to_path(parent, name)?;
 
         let flags = self.parse_open_flags(flags as i32);
-        let (host_mode, complete) = match self.cfg.semantics {
-            PermissionSemantics::LinuxComplete => {
-                let mode = if (flags & libc::O_DIRECTORY) != 0 {
-                    0o700
-                } else {
-                    0o600
-                };
-                (mode, true)
-            }
-            PermissionSemantics::LinuxSimplified => (mode & !(umask & 0o777), false),
-        };
-        let gid = if complete {
-            self.group_for_new_entry(&ctx, parent)?.0
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        let (gid, inherit) = if complete {
+            self.group_for_new_entry(&ctx, parent)?
         } else {
-            ctx.gid
+            (ctx.gid, false)
+        };
+        let keeps_group = complete && inherit && gid != ACCESSOR_ID;
+        let wanted = mode & !(umask & 0o777) & 0o7777;
+        let host_mode = if keeps_group {
+            0o600
+        } else {
+            (wanted | 0o600) & 0o777
         };
 
         // Safe because this doesn't modify any memory and we check the return value. We don't
         // really check `flags` because if the kernel can't handle poorly specified flags then we
         // have much bigger problems.
-        let fd = unsafe {
+        let mut fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                flags | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 host_mode,
             )
         };
+        // The guest can ask to create a file it has not seen the Mac make, which keeps its owner and mode.
+        let created = fd >= 0;
+        if !created
+            && flags & libc::O_EXCL == 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
+        {
+            fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    (flags & !libc::O_CREAT) | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+        }
         if fd < 0 {
             return Err(linux_error(io::Error::last_os_error()));
         }
         let ihandle = InodeHandle::Fd(fd);
 
-        if complete {
-            if let Err(e) = set_stat(
+        let written = if !created || !complete {
+            Ok(())
+        } else if keeps_group {
+            set_xattr_stat(
                 &ctx,
-                self.cfg.semantics,
                 &ihandle,
                 None,
                 Some((ctx.uid, gid)),
                 Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
-            ) {
-                unsafe { libc::close(fd) };
-                return Err(e);
-            }
+            )
+        } else {
+            istat(&ctx, self.cfg.semantics, &ihandle, true)
+                .and_then(|st| set_mac_mode(&ctx, &ihandle, st, false, wanted, false))
+        };
+        if let Err(e) = written {
+            unsafe { libc::close(fd) };
+            return Err(e);
         }
 
         // Set security context
@@ -1862,11 +1975,16 @@ impl FileSystem for PassthroughFs {
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
         // The owner and mode were just written, so the entry needs no lookup.
-        let entry = if complete && is_valid_owner(Some((ctx.uid, gid))) {
+        let plain = !keeps_group && wanted & 0o600 == 0o600;
+        let entry = if created && complete && (plain || keeps_group && is_valid_owner(Some((ctx.uid, gid)))) {
             let mut st = fstat(&ctx, self.cfg.semantics, fd, true)?;
             let data = self.inode_for(&st);
-            let mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
-            data.remember_owner(&mut st, ctx.uid, gid, mode);
+            if keeps_group {
+                let mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
+                data.remember_owner(&mut st, ctx.uid, gid, mode);
+            } else {
+                data.remember_no_override(&mut st);
+            }
             Entry {
                 inode: data.inode,
                 generation: 0,
@@ -2288,9 +2406,8 @@ impl FileSystem for PassthroughFs {
                 };
                 if fd > 0 {
                     if complete {
-                        if let Err(e) = set_stat(
+                        if let Err(e) = set_xattr_stat(
                             &ctx,
-                            self.cfg.semantics,
                             &InodeHandle::Fd(fd),
                             None,
                             None,
@@ -2381,17 +2498,13 @@ impl FileSystem for PassthroughFs {
             };
 
             let mut entry = self.lookup(ctx, parent, name)?;
-            if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
+            let (gid, inherit) = match self.cfg.semantics {
+                PermissionSemantics::LinuxComplete => self.group_for_new_entry(&ctx, parent)?,
+                PermissionSemantics::LinuxSimplified => (ctx.gid, false),
+            };
+            if inherit && gid != ACCESSOR_ID {
                 let mode = libc::S_IFLNK | 0o777;
-                let (gid, _) = self.group_for_new_entry(&ctx, parent)?;
-                set_stat(
-                    &ctx,
-                    self.cfg.semantics,
-                    &ihandle,
-                    None,
-                    Some((ctx.uid, gid)),
-                    Some(mode as u32),
-                )?;
+                set_xattr_stat(&ctx, &ihandle, None, Some((ctx.uid, gid)), Some(mode as u32))?;
                 entry.attr.st_uid = ctx.uid;
                 entry.attr.st_gid = gid;
                 entry.attr.st_mode = mode;
