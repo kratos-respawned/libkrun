@@ -44,6 +44,12 @@ impl Default for VirtioFsConfig {
 
 unsafe impl ByteValued for VirtioFsConfig {}
 
+// How long the guest may trust a name it got from the host. A file the Mac
+// adds, removes or renames shows in the guest after at most this long.
+const CACHE_TIMEOUT: Duration = Duration::from_millis(500);
+// Shorter for attributes: git keeps a cached mtime and size in its index.
+const ATTR_TIMEOUT: Duration = Duration::from_millis(100);
+
 pub struct Fs {
     avail_features: u64,
     acked_features: u64,
@@ -82,14 +88,14 @@ impl Fs {
             // As uid/gid are context-dependent, attributes can't be cached.
             Duration::from_secs(0)
         } else {
-            // The value defined as default in virtio-fs.
-            Duration::from_secs(5)
+            ATTR_TIMEOUT
         };
 
         let fs_cfg = shared_dir.map(|root_dir| passthrough::Config {
             root_dir,
             semantics,
             attr_timeout,
+            entry_timeout: CACHE_TIMEOUT,
             ..Default::default()
         });
 
