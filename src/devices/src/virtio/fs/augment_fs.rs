@@ -204,6 +204,10 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         self.inner.getattr(ctx, inode, handle)
     }
 
+    fn attr_flags(&self, inode: Inode, attr: &bindings::stat64) -> u32 {
+        self.inner.attr_flags(inode, attr)
+    }
+
     fn setattr(
         &self,
         ctx: Context,

@@ -243,11 +243,12 @@ impl<F: FileSystem + Sync> Server<F> {
             .getattr(Context::from(in_header), in_header.nodeid.into(), handle)
         {
             Ok((st, timeout)) => {
+                let flags = self.fs.attr_flags(in_header.nodeid.into(), &st);
                 let out = AttrOut {
                     attr_valid: timeout.as_secs(),
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
-                    attr: st.into(),
+                    attr: Attr::with_flags(st, flags),
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }

@@ -531,6 +531,10 @@ pub const FUSE_COMPAT_22_INIT_OUT_SIZE: u32 = 24;
 /// Object is a submount root
 pub const ATTR_SUBMOUNT: u32 = 1;
 
+/// Tug's guest kernel only: the file's mtime comes from a write of this guest, so the pages
+/// the guest kept from that write are still the file's content.
+pub const ATTR_OWN_WRITE: u32 = 1 << 31;
+
 /// Kill suid and sgid if executable
 pub const OPEN_KILL_SUIDGID: u32 = 1;
 
