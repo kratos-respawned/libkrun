@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{bounded, unbounded, Sender};
 use nix::errno::Errno;
 use utils::worker_message::WorkerMessage;
 
@@ -831,6 +831,7 @@ pub struct PassthroughFs {
 
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
+    released: Sender<Arc<HandleData>>,
 
     map_windows: Mutex<HashMap<u64, u64>>,
 
@@ -859,12 +860,18 @@ impl PassthroughFs {
 
         unsafe { libc::close(fd) };
 
+        let (released, to_close) = bounded::<Arc<HandleData>>(4096);
+        std::thread::Builder::new()
+            .name("fs closer".into())
+            .spawn(move || to_close.iter().for_each(drop))?;
+
         Ok(PassthroughFs {
             inodes: RwLock::new(MultikeyBTreeMap::new()),
             inode_alloc,
 
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            released,
 
             map_windows: Mutex::new(HashMap::new()),
 
@@ -1118,9 +1125,11 @@ impl PassthroughFs {
 
         if let btree_map::Entry::Occupied(e) = handles.entry(handle) {
             if e.get().inode == inode {
-                // We don't need to close the file here because that will happen automatically when
-                // the last `Arc` is dropped.
-                e.remove();
+                let file = e.remove();
+                drop(handles);
+                // Closing a file that was written takes APFS 7 to 20 us, which the vCPU that
+                // released it need not wait for. With the closer behind, close here.
+                let _ = self.released.try_send(file);
                 return Ok(());
             }
         }
