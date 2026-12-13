@@ -1033,32 +1033,35 @@ impl PassthroughFs {
             ino: st.st_ino,
             dev: st.st_dev,
         };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            let data = Arc::new(InodeData {
-                inode,
-                ino: st.st_ino,
-                dev: st.st_dev,
-                refcount: AtomicU64::new(1),
-                unlinked_fd: AtomicI64::new(-1),
-                owner: Mutex::new(None),
-                opened_mtime: Mutex::new(None),
-            });
-            self.inodes
-                .write()
-                .unwrap()
-                .insert(inode, altkey, data.clone());
-            data
+        // The reference is taken under the lock, or a concurrent forget can drop the inode in
+        // between. A miss is checked again under the write lock: inserting a second inode for the
+        // same file would remove the first one, which another lookup has already handed out.
+        let found = |inodes: &MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>| {
+            inodes.get_alt(&altkey).map(|data| {
+                // Matches with the release store in `forget`.
+                data.refcount.fetch_add(1, Ordering::Acquire);
+                data.clone()
+            })
+        };
+        if let Some(data) = found(&self.inodes.read().unwrap()) {
+            return data;
         }
+        let mut inodes = self.inodes.write().unwrap();
+        if let Some(data) = found(&inodes) {
+            return data;
+        }
+        let inode = self.inode_alloc.next();
+        let data = Arc::new(InodeData {
+            inode,
+            ino: st.st_ino,
+            dev: st.st_dev,
+            refcount: AtomicU64::new(1),
+            unlinked_fd: AtomicI64::new(-1),
+            owner: Mutex::new(None),
+            opened_mtime: Mutex::new(None),
+        });
+        inodes.insert(inode, altkey, data.clone());
+        data
     }
 
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
