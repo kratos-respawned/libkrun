@@ -19,11 +19,12 @@ use super::super::{
 };
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
-use super::worker::FsWorker;
+use super::worker::{FsWorker, QueueServer};
 use super::ExportTable;
 use super::{defs, defs::uapi};
 use crate::virtio::passthrough::PermissionSemantics;
 use crate::virtio::InterruptTransport;
+use crate::BusWriteAction;
 
 #[derive(Copy, Clone)]
 #[repr(C, packed)]
@@ -54,6 +55,7 @@ pub struct Fs {
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry>,
     worker_thread: Option<JoinHandle<()>>,
+    request_queue: Option<Arc<QueueServer>>,
     worker_stopfd: EventFd,
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
@@ -104,6 +106,7 @@ impl Fs {
             read_only,
             virtual_entries,
             worker_thread: None,
+            request_queue: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code,
             #[cfg(target_os = "macos")]
@@ -225,6 +228,7 @@ impl VirtioDevice for Fs {
             error!("virtio_fs: failed to create worker: {}", e);
             ActivateError::BadActivate
         })?;
+        self.request_queue = Some(worker.request_queue());
         self.worker_thread = Some(worker.run());
 
         self.device_state = DeviceState::Activated(mem, interrupt);
@@ -239,7 +243,15 @@ impl VirtioDevice for Fs {
         self.shm_region.as_ref()
     }
 
+    fn queue_action(&mut self, queue_index: u32) -> Option<Arc<dyn BusWriteAction>> {
+        match &self.request_queue {
+            Some(queue) if queue_index as usize == defs::REQ_INDEX => Some(queue.clone()),
+            _ => None,
+        }
+    }
+
     fn reset(&mut self) -> bool {
+        self.request_queue = None;
         if let Some(worker) = self.worker_thread.take() {
             let _ = self.worker_stopfd.write(1);
             if let Err(e) = worker.join() {
