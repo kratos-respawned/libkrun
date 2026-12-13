@@ -16,7 +16,7 @@ use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Sender};
 use nix::errno::Errno;
@@ -63,6 +63,14 @@ struct InodeData {
     unlinked_fd: AtomicI64,
     owner: Mutex<Option<OwnerOverride>>,
     opened_mtime: Mutex<Option<(i64, i64)>>,
+    entry_group: Mutex<Option<EntryGroup>>,
+}
+
+/// What a directory gives its new entries, as last read from the Mac.
+struct EntryGroup {
+    read_at: Instant,
+    gid: u32,
+    inherited: bool,
 }
 
 /// The owner and mode last read from the override xattr, valid while the
@@ -504,7 +512,9 @@ fn set_mac_mode(
     recorded: bool,
 ) -> io::Result<()> {
     let owner_bits = if directory { 0o700 } else { 0o600 };
-    set_host_stat(file, None, Some(mode | owner_bits))?;
+    if st.st_mode as u32 & 0o7777 != mode | owner_bits {
+        set_host_stat(file, None, Some(mode | owner_bits))?;
+    }
     if mode & owner_bits != owner_bits {
         set_xattr_stat(ctx, file, Some(st), None, Some(mode))
     } else if recorded {
@@ -1146,6 +1156,7 @@ impl PassthroughFs {
             unlinked_fd: AtomicI64::new(-1),
             owner: Mutex::new(None),
             opened_mtime: Mutex::new(None),
+            entry_group: Mutex::new(None),
         });
         inodes.insert(inode, altkey, data.clone());
         data
@@ -1172,14 +1183,30 @@ impl PassthroughFs {
         Ok((st, self.cfg.attr_timeout))
     }
 
-    // Like Linux, a directory with the set-group-ID bit gives new entries its group.
+    // Like Linux, a directory with the set-group-ID bit gives new entries its group. The
+    // answer is kept for as long as the guest keeps attributes, so a run of creates in one
+    // directory asks the Mac once.
     fn group_for_new_entry(&self, ctx: &Context, parent: Inode) -> io::Result<(u32, bool)> {
-        let (st, _) = self.do_getattr(ctx, parent)?;
-        if st.st_mode & libc::S_ISGID != 0 {
-            Ok((st.st_gid, true))
-        } else {
-            Ok((ctx.gid, false))
-        }
+        let data = self.inodes.read().unwrap().get(&parent).cloned();
+        let data = data.ok_or_else(ebadf)?;
+        let mut kept = data.entry_group.lock().unwrap();
+        let fresh = kept
+            .as_ref()
+            .filter(|group| group.read_at.elapsed() < self.cfg.attr_timeout);
+        let (gid, inherited) = match fresh {
+            Some(group) => (group.gid, group.inherited),
+            None => {
+                let (st, _) = self.do_getattr(ctx, parent)?;
+                let inherited = st.st_mode & libc::S_ISGID != 0;
+                *kept = Some(EntryGroup {
+                    read_at: Instant::now(),
+                    gid: st.st_gid,
+                    inherited,
+                });
+                (st.st_gid, inherited)
+            }
+        };
+        Ok(if inherited { (gid, true) } else { (ctx.gid, false) })
     }
 
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
@@ -1624,6 +1651,7 @@ impl FileSystem for PassthroughFs {
                 unlinked_fd: AtomicI64::new(-1),
                 owner: Mutex::new(None),
                 opened_mtime: Mutex::new(None),
+                entry_group: Mutex::new(None),
             }),
         );
 
@@ -1790,8 +1818,21 @@ impl FileSystem for PassthroughFs {
                     Some(mode & !umask | setgid),
                 )?;
             } else if complete {
-                let st = istat(&ctx, self.cfg.semantics, &ihandle, true)?;
-                set_mac_mode(&ctx, &ihandle, st, true, (mode & !umask | setgid) & 0o7777, false)?;
+                let wanted = (mode & !umask | setgid) & 0o7777;
+                let mut st = istat(&ctx, self.cfg.semantics, &ihandle, true)?;
+                if st.st_mode as u32 & 0o7777 == wanted {
+                    let data = self.inode_for(&st);
+                    data.remember_no_override(&mut st);
+                    return Ok(Entry {
+                        inode: data.inode,
+                        generation: 0,
+                        attr: st,
+                        attr_flags: 0,
+                        attr_timeout: self.cfg.attr_timeout,
+                        entry_timeout: self.cfg.entry_timeout,
+                    });
+                }
+                set_mac_mode(&ctx, &ihandle, st, true, wanted, false)?;
             }
             self.lookup(ctx, parent, name)
         } else {
@@ -1937,6 +1978,7 @@ impl FileSystem for PassthroughFs {
         }
         let ihandle = InodeHandle::Fd(fd);
 
+        let mut as_asked = None;
         let written = if !created || !complete {
             Ok(())
         } else if keeps_group {
@@ -1948,8 +1990,14 @@ impl FileSystem for PassthroughFs {
                 Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
             )
         } else {
-            istat(&ctx, self.cfg.semantics, &ihandle, true)
-                .and_then(|st| set_mac_mode(&ctx, &ihandle, st, false, wanted, false))
+            fstat(&ctx, self.cfg.semantics, fd, true).and_then(|st| {
+                if st.st_mode as u32 & 0o7777 == wanted {
+                    as_asked = Some(st);
+                    Ok(())
+                } else {
+                    set_mac_mode(&ctx, &ihandle, st, false, wanted, false)
+                }
+            })
         };
         if let Err(e) = written {
             unsafe { libc::close(fd) };
@@ -1974,7 +2022,10 @@ impl FileSystem for PassthroughFs {
         // The owner and mode were just written, so the entry needs no lookup.
         let plain = !keeps_group && wanted & 0o600 == 0o600;
         let entry = if created && complete && (plain || keeps_group && is_valid_owner(Some((ctx.uid, gid)))) {
-            let mut st = fstat(&ctx, self.cfg.semantics, fd, true)?;
+            let mut st = match as_asked {
+                Some(st) => st,
+                None => fstat(&ctx, self.cfg.semantics, fd, true)?,
+            };
             let data = self.inode_for(&st);
             if keeps_group {
                 let mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
@@ -2150,6 +2201,12 @@ impl FileSystem for PassthroughFs {
         } else {
             self.inode_to_handle(inode, true)?
         };
+
+        if valid.intersects(SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID) {
+            if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+                *data.entry_group.lock().unwrap() = None;
+            }
+        }
 
         if valid.contains(SetattrValid::MODE) {
             set_stat(
