@@ -92,14 +92,31 @@ impl Display for Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+const VM_FLAGS_PURGABLE: libc::c_int = 0x0002;
+const VM_FLAGS_OVERWRITE: libc::c_int = 0x4000;
+
+unsafe extern "C" {
+    static mach_task_self_: libc::mach_port_t;
+    fn mach_vm_allocate(
+        target: libc::mach_port_t,
+        address: *mut u64,
+        size: u64,
+        flags: libc::c_int,
+    ) -> libc::kern_return_t;
+}
+
 /// Maps fresh anonymous memory over the `len` bytes of guest memory at `guest_addr`, whose host
-/// address is `host_addr`, with one mmap() for each block of `RECLAIM_BLOCK_SIZE` guest physical
-/// addresses (the part of it that is in the range). XNU keeps these mappings apart, as the tests
-/// check, so each block is a VM object of its own, which is freed with all of its pages when the
-/// block is replaced.
+/// address is `host_addr`, with one allocation for each block of `RECLAIM_BLOCK_SIZE` guest
+/// physical addresses (the part of it that is in the range). Each block is a VM object of its
+/// own, as the tests check, which is freed with all of its pages when the block is replaced.
 ///
-/// A block that can't be replaced keeps its pages, because XNU puts them back when a MAP_FIXED
-/// mmap() fails. The other blocks are replaced anyway, and the first error is returned.
+/// The objects are purgeable ones that are never made volatile. XNU charges the pages of such an
+/// object to the task that owns it, once each. It charges the pages of an ordinary anonymous
+/// object once for each address space that maps them, so a page that both the guest and one of
+/// the VMM's devices have touched would count twice in the VMM's footprint.
+///
+/// A block that can't be replaced keeps its pages, because XNU puts them back when the
+/// allocation fails. The other blocks are replaced anyway, and the first error is returned.
 ///
 /// # Safety
 ///
@@ -112,17 +129,16 @@ unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io:
         let block_end = (addr + 1).next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
         // SAFETY: the block is within the range, which the caller vouches for.
         let ret = unsafe {
-            libc::mmap(
-                host_addr.add((addr - guest_addr) as usize).cast(),
-                (block_end - addr) as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
-                -1,
-                0,
+            let mut block = host_addr.add((addr - guest_addr) as usize) as u64;
+            mach_vm_allocate(
+                mach_task_self_,
+                &mut block,
+                block_end - addr,
+                VM_FLAGS_OVERWRITE | VM_FLAGS_PURGABLE,
             )
         };
-        if ret == libc::MAP_FAILED && first_err.is_none() {
-            first_err = Some(io::Error::last_os_error());
+        if ret != libc::KERN_SUCCESS && first_err.is_none() {
+            first_err = Some(io::Error::other(format!("mach_vm_allocate: {ret}")));
         }
         addr = block_end;
     }
@@ -914,6 +930,41 @@ mod tests {
             assert!(objects.insert(entry.object_id), "block {block:#x}");
         }
         assert!(reads(&gm, ram, 1));
+    }
+
+    /// Whether the memory at `addr` is in a purgeable object that isn't volatile, which XNU
+    /// charges to its owner once per page however many address spaces map it.
+    fn is_charged_once(addr: u64) -> bool {
+        const VM_PURGABLE_GET_STATE: libc::c_int = 1;
+        const VM_PURGABLE_NONVOLATILE: libc::c_int = 0;
+        unsafe extern "C" {
+            fn mach_vm_purgable_control(
+                target: libc::mach_port_t,
+                address: u64,
+                control: libc::c_int,
+                state: *mut libc::c_int,
+            ) -> libc::kern_return_t;
+        }
+        let mut state = -1;
+        // SAFETY: the pointer is to a local.
+        let ret = unsafe {
+            mach_vm_purgable_control(mach_task_self_, addr, VM_PURGABLE_GET_STATE, &mut state)
+        };
+        ret == libc::KERN_SUCCESS && state == VM_PURGABLE_NONVOLATILE
+    }
+
+    #[test]
+    fn test_blocks_are_charged_once_also_after_being_replaced() {
+        let (gm, ram) = ram_memory(DRAM_MEM_START_EFI, 4 * MIB);
+        assert!(!is_charged_once(host_addr(&gm, ram.start)));
+        map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        touch(&gm, ram.clone(), 1);
+        // SAFETY: the range is within the memory, and its contents aren't needed.
+        unsafe { map_fresh_blocks(host_addr(&gm, ram.start) as *mut u8, ram.start, MIB) }.unwrap();
+
+        for block in ram.step_by(RECLAIM_BLOCK_SIZE as usize) {
+            assert!(is_charged_once(host_addr(&gm, block)), "block {block:#x}");
+        }
     }
 
     #[test]
