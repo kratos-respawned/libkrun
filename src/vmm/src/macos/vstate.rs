@@ -936,12 +936,14 @@ mod tests {
     #[test]
     fn test_map_fresh_blocks_follows_guest_physical_blocks() {
         // RAM that starts and ends in the middle of a block has a shorter first and last block.
-        let start = DRAM_MEM_START_EFI + MIB;
-        let (gm, ram) = ram_memory(start, 6 * MIB);
+        const BLOCK: u64 = RECLAIM_BLOCK_SIZE;
+        let start = DRAM_MEM_START_EFI + BLOCK / 2;
+        let (gm, ram) = ram_memory(start, 3 * BLOCK);
         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
         touch(&gm, ram, 1);
 
-        let entries: Vec<_> = [start, start + MIB, start + 3 * MIB, start + 5 * MIB]
+        let blocks = [start, start + BLOCK / 2, start + 3 * BLOCK / 2, start + 5 * BLOCK / 2];
+        let entries: Vec<_> = blocks
             .into_iter()
             .map(|addr| {
                 let entry = vm_map::entry(host_addr(&gm, addr));
@@ -951,10 +953,10 @@ mod tests {
         assert_eq!(
             entries,
             [
-                (host_addr(&gm, start), MIB),
-                (host_addr(&gm, start + MIB), 2 * MIB),
-                (host_addr(&gm, start + 3 * MIB), 2 * MIB),
-                (host_addr(&gm, start + 5 * MIB), MIB),
+                (host_addr(&gm, blocks[0]), BLOCK / 2),
+                (host_addr(&gm, blocks[1]), BLOCK),
+                (host_addr(&gm, blocks[2]), BLOCK),
+                (host_addr(&gm, blocks[3]), BLOCK / 2),
             ]
         );
     }
@@ -1033,10 +1035,10 @@ mod tests {
         // one, and a run that ends in the middle of one.
         for (addr, len) in [
             (ram.start + 2 * MIB, 0),
-            (ram.start + 2 * MIB, MIB),
+            (ram.start + 2 * MIB, RECLAIM_BLOCK_SIZE / 2),
             (ram.start + 2 * MIB, RECLAIM_BLOCK_SIZE - page_size()),
-            (ram.start + 3 * MIB, RECLAIM_BLOCK_SIZE),
-            (ram.start + 2 * MIB, 3 * MIB),
+            (ram.start + 2 * MIB + RECLAIM_BLOCK_SIZE / 2, RECLAIM_BLOCK_SIZE),
+            (ram.start + 2 * MIB, RECLAIM_BLOCK_SIZE + RECLAIM_BLOCK_SIZE / 2),
             (ram.start + 2 * MIB, 6 * MIB + page_size()),
         ] {
             assert!(
