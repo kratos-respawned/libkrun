@@ -1064,6 +1064,16 @@ impl PassthroughFs {
         Ok((st, self.cfg.attr_timeout))
     }
 
+    // Like Linux, a directory with the set-group-ID bit gives new entries its group.
+    fn group_for_new_entry(&self, ctx: &Context, parent: Inode) -> io::Result<(u32, bool)> {
+        let (st, _) = self.do_getattr(ctx, parent)?;
+        if st.st_mode & libc::S_ISGID != 0 {
+            Ok((st.st_gid, true))
+        } else {
+            Ok((ctx.gid, false))
+        }
+    }
+
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
         let fd =
             unsafe { libc::openat(parent_fd, name.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) };
@@ -1180,6 +1190,7 @@ impl PassthroughFs {
         extensions: Extensions,
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
+        let (gid, _) = self.group_for_new_entry(&ctx, parent)?;
 
         let fd = unsafe {
             libc::open(
@@ -1205,7 +1216,7 @@ impl PassthroughFs {
                 &ctx,
                 &ihandle,
                 None,
-                Some((ctx.uid, ctx.gid)),
+                Some((ctx.uid, gid)),
                 Some(mode & !umask),
             ) {
                 unsafe { libc::close(fd) };
@@ -1639,6 +1650,12 @@ impl FileSystem for PassthroughFs {
             PermissionSemantics::LinuxComplete => (0o700, true),
             PermissionSemantics::LinuxSimplified => ((mode & !umask) as u16, false),
         };
+        let (gid, inherit) = if complete {
+            self.group_for_new_entry(&ctx, parent)?
+        } else {
+            (ctx.gid, false)
+        };
+        let setgid = if inherit { libc::S_ISGID as u32 } else { 0 };
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
@@ -1655,8 +1672,8 @@ impl FileSystem for PassthroughFs {
                     self.cfg.semantics,
                     &ihandle,
                     None,
-                    Some((ctx.uid, ctx.gid)),
-                    Some(mode & !umask),
+                    Some((ctx.uid, gid)),
+                    Some(mode & !umask | setgid),
                 )?;
             }
             self.lookup(ctx, parent, name)
@@ -1772,6 +1789,11 @@ impl FileSystem for PassthroughFs {
             }
             PermissionSemantics::LinuxSimplified => (mode & !(umask & 0o777), false),
         };
+        let gid = if complete {
+            self.group_for_new_entry(&ctx, parent)?.0
+        } else {
+            ctx.gid
+        };
 
         // Safe because this doesn't modify any memory and we check the return value. We don't
         // really check `flags` because if the kernel can't handle poorly specified flags then we
@@ -1794,7 +1816,7 @@ impl FileSystem for PassthroughFs {
                 self.cfg.semantics,
                 &ihandle,
                 None,
-                Some((ctx.uid, ctx.gid)),
+                Some((ctx.uid, gid)),
                 Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
             ) {
                 unsafe { libc::close(fd) };
@@ -1818,11 +1840,11 @@ impl FileSystem for PassthroughFs {
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
         // The owner and mode were just written, so the entry needs no lookup.
-        let entry = if complete && is_valid_owner(Some((ctx.uid, ctx.gid))) {
+        let entry = if complete && is_valid_owner(Some((ctx.uid, gid))) {
             let mut st = fstat(&ctx, self.cfg.semantics, fd, true)?;
             let data = self.inode_for(&st);
             let mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
-            data.remember_owner(&mut st, ctx.uid, ctx.gid, mode);
+            data.remember_owner(&mut st, ctx.uid, gid, mode);
             Entry {
                 inode: data.inode,
                 generation: 0,
@@ -2030,8 +2052,13 @@ impl FileSystem for PassthroughFs {
             remove_security_capability(&ihandle);
             let st = istat(&ctx, self.cfg.semantics, &ihandle, false)?;
 
-            // Clear suid/sgid if UID or GID is being changed
-            let new_mode = clear_suid_sgid(st.st_mode as u32);
+            // Clear suid/sgid if UID or GID is being changed, as Linux does for everything
+            // but directories.
+            let new_mode = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                st.st_mode as u32
+            } else {
+                clear_suid_sgid(st.st_mode as u32)
+            };
             let new_mode = if new_mode != st.st_mode as u32 {
                 Some(new_mode)
             } else {
@@ -2334,16 +2361,17 @@ impl FileSystem for PassthroughFs {
             let mut entry = self.lookup(ctx, parent, name)?;
             if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
                 let mode = libc::S_IFLNK | 0o777;
+                let (gid, _) = self.group_for_new_entry(&ctx, parent)?;
                 set_stat(
                     &ctx,
                     self.cfg.semantics,
                     &ihandle,
                     None,
-                    Some((ctx.uid, ctx.gid)),
+                    Some((ctx.uid, gid)),
                     Some(mode as u32),
                 )?;
                 entry.attr.st_uid = ctx.uid;
-                entry.attr.st_gid = ctx.gid;
+                entry.attr.st_gid = gid;
                 entry.attr.st_mode = mode;
             }
             Ok(entry)
