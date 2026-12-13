@@ -15,7 +15,7 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, unbounded, Sender};
@@ -133,6 +133,12 @@ impl InodeData {
         }
     }
 
+    fn unchanged_since_last_open(&self, st: &bindings::stat64) -> bool {
+        let mtime = (st.st_mtime, st.st_mtime_nsec);
+        let previous = self.opened_mtime.lock().unwrap().replace(mtime);
+        previous == Some(mtime) || self.holds_guest_write(st)
+    }
+
     fn holds_guest_write(&self, st: &bindings::stat64) -> bool {
         *self.written_mtime.lock().unwrap() == Some((st.st_mtime, st.st_mtime_nsec))
     }
@@ -246,8 +252,20 @@ impl DirStream {
 struct HandleData {
     inode: Inode,
     node: Arc<InodeData>,
-    file: RwLock<File>,
+    file: OnceLock<RwLock<File>>,
     dirstream: Mutex<DirStream>,
+}
+
+impl HandleData {
+    // A directory is opened on the Mac when the guest first reads it. The guest keeps listings,
+    // so most opendir() calls never read, and open() is the Mac's slowest call here.
+    fn opened(&self, fs: &PassthroughFs) -> io::Result<&RwLock<File>> {
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        let file = fs.open_inode(self.inode, libc::O_RDONLY)?;
+        Ok(self.file.get_or_init(|| RwLock::new(file)))
+    }
 }
 
 fn ebadf() -> io::Error {
@@ -1021,7 +1039,7 @@ impl PassthroughFs {
         // stream or a stream that has been rewound. If that's the case, make sure
         // the cache will be refreshed.
         if offset == 0 && ds.ready {
-            let fd = data.file.write().unwrap().as_raw_fd();
+            let fd = data.opened(self)?.write().unwrap().as_raw_fd();
             unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
             ds.entries.clear();
             ds.ready = false;
@@ -1029,7 +1047,8 @@ impl PassthroughFs {
 
         if !ds.ready {
             // Fill the cache on first call
-            if let Err(e) = ds.fill_from_fd(data.file.write().unwrap().as_raw_fd()) {
+            let fd = data.opened(self)?.write().unwrap().as_raw_fd();
+            if let Err(e) = ds.fill_from_fd(fd) {
                 if ds.entries.is_empty() {
                     return Err(e);
                 }
@@ -1065,16 +1084,6 @@ impl PassthroughFs {
         Ok(())
     }
 
-    fn unchanged_for_guest(&self, ctx: &Context, node: &InodeData, file: &RwLock<File>) -> bool {
-        let fd = file.read().unwrap().as_raw_fd();
-        let Ok(st) = fstat(ctx, self.cfg.semantics, fd, true) else {
-            return false;
-        };
-        let mtime = (st.st_mtime, st.st_mtime_nsec);
-        let previous = node.opened_mtime.lock().unwrap().replace(mtime);
-        previous == Some(mtime) || node.holds_guest_write(&st)
-    }
-
     fn do_open(
         &self,
         ctx: &Context,
@@ -1084,36 +1093,46 @@ impl PassthroughFs {
         directory: bool,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
+        let node = self.inodes.read().unwrap().get(&inode).cloned();
+        let node = node.ok_or_else(ebadf)?;
+        let file = OnceLock::new();
 
-        let file = RwLock::new(self.open_inode(inode, flags)?);
+        let unchanged = if directory {
+            let ihandle = self.inode_to_handle(inode, true)?;
+            let st = istat(ctx, self.cfg.semantics, &ihandle, true).map_err(stale_if_gone)?;
+            node.unchanged_since_last_open(&st)
+        } else {
+            let opened = self.open_inode(inode, flags)?;
+            let fd = opened.as_raw_fd();
+            let _ = file.set(RwLock::new(opened));
 
-        // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
-        if (flags & libc::O_TRUNC) != 0 && kill_priv {
-            let fd = file.read().unwrap().as_raw_fd();
-            let ihandle = InodeHandle::Fd(fd);
+            // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
+            if (flags & libc::O_TRUNC) != 0 && kill_priv {
+                let ihandle = InodeHandle::Fd(fd);
 
-            remove_security_capability(&ihandle);
+                remove_security_capability(&ihandle);
 
-            if let Ok(st) = fstat(ctx, self.cfg.semantics, fd, false) {
-                let new_mode = clear_suid_sgid(st.st_mode as u32);
-                if new_mode != st.st_mode as u32 {
-                    if let Err(err) = set_stat(
-                        ctx,
-                        self.cfg.semantics,
-                        &ihandle,
-                        Some(st),
-                        None,
-                        Some(new_mode),
-                    ) {
-                        error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                if let Ok(st) = fstat(ctx, self.cfg.semantics, fd, false) {
+                    let new_mode = clear_suid_sgid(st.st_mode as u32);
+                    if new_mode != st.st_mode as u32 {
+                        if let Err(err) = set_stat(
+                            ctx,
+                            self.cfg.semantics,
+                            &ihandle,
+                            Some(st),
+                            None,
+                            Some(new_mode),
+                        ) {
+                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                        }
                     }
                 }
             }
-        }
 
-        let node = self.inodes.read().unwrap().get(&inode).cloned();
-        let node = node.ok_or_else(ebadf)?;
-        let unchanged = self.unchanged_for_guest(ctx, &node, &file);
+            fstat(ctx, self.cfg.semantics, fd, true)
+                .map(|st| node.unchanged_since_last_open(&st))
+                .unwrap_or(false)
+        };
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
@@ -2060,7 +2079,7 @@ impl FileSystem for PassthroughFs {
         }
 
         // Safe because we just opened this fd.
-        let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
+        let file = OnceLock::from(RwLock::new(unsafe { File::from_raw_fd(fd) }));
 
         // The owner and mode were just written, so the entry needs no lookup.
         let plain = !keeps_group && wanted & 0o600 == 0o600;
@@ -2138,7 +2157,7 @@ impl FileSystem for PassthroughFs {
 
         // This is safe because write_from uses preadv64, so the underlying file descriptor
         // offset is not affected by this operation.
-        let f = data.file.read().unwrap();
+        let f = data.opened(self)?.read().unwrap();
         w.write_from(&f, size as usize, offset)
     }
 
@@ -2166,7 +2185,7 @@ impl FileSystem for PassthroughFs {
 
         // This is safe because read_to uses pwritev64, so the underlying file descriptor
         // offset is not affected by this operation.
-        let f = data.file.read().unwrap();
+        let f = data.opened(self)?.read().unwrap();
         let result = r.read_to(&f, size as usize, offset);
         if result.is_ok() {
             data.node.wrote(f.as_raw_fd());
@@ -2214,7 +2233,7 @@ impl FileSystem for PassthroughFs {
         // the Mac removed or replaced its name.
         match open_file {
             Some(data) => {
-                let fd = data.file.read().unwrap().as_raw_fd();
+                let fd = data.opened(self)?.read().unwrap().as_raw_fd();
                 let st = self.stat_with_owner(&ctx, inode, &InodeHandle::Fd(fd))?;
                 Ok((st, self.cfg.attr_timeout))
             }
@@ -2249,7 +2268,7 @@ impl FileSystem for PassthroughFs {
                 .cloned()
                 .ok_or_else(ebadf)?;
 
-            let fd = hd.file.write().unwrap().as_raw_fd();
+            let fd = hd.opened(self)?.write().unwrap().as_raw_fd();
             InodeHandle::Fd(fd)
         } else {
             self.inode_to_handle(inode, true)?
@@ -2651,7 +2670,7 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.opened(self)?.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::fsync(fd) };
@@ -2978,7 +2997,7 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.opened(self)?.write().unwrap().as_raw_fd();
 
         const SUPPORTED_FLAGS: i32 = bindings::LINUX_FALLOC_FL_ALLOCATE_RANGE
             | bindings::LINUX_FALLOC_FL_KEEP_SIZE
@@ -3084,7 +3103,7 @@ impl FileSystem for PassthroughFs {
             whence as i32
         };
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.opened(self)?.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::lseek(fd, offset as bindings::off64_t, mwhence as libc::c_int) };
