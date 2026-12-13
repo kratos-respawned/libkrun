@@ -274,6 +274,12 @@ fn get_xattr_common(buf: &[u8]) -> io::Result<(Option<u32>, Option<u32>, Option<
     Ok((uid, gid, mode))
 }
 
+// Reading an xattr that is not there costs APFS several times what listing the names does.
+fn may_hold_override(listed: isize, names: &[u8]) -> bool {
+    let key = &XATTR_KEY[..XATTR_KEY.len() - 1];
+    listed < 0 || names[..listed as usize].split(|c| *c == 0).any(|name| name == key)
+}
+
 fn get_xattr_fstat(
     fd: RawFd,
     st: bindings::stat64,
@@ -284,6 +290,12 @@ fn get_xattr_fstat(
     } else {
         0
     };
+    let mut names = [0u8; 512];
+    let listed =
+        unsafe { libc::flistxattr(fd, names.as_mut_ptr() as *mut i8, names.len(), options) };
+    if !may_hold_override(listed, &names) {
+        return Ok((None, None, None));
+    }
     let res = unsafe {
         libc::fgetxattr(
             fd,
@@ -314,6 +326,18 @@ fn get_xattr_lstat(
     } else {
         0
     };
+    let mut names = [0u8; 512];
+    let listed = unsafe {
+        libc::listxattr(
+            path.as_ptr(),
+            names.as_mut_ptr() as *mut i8,
+            names.len(),
+            options,
+        )
+    };
+    if !may_hold_override(listed, &names) {
+        return Ok((None, None, None));
+    }
     let res = unsafe {
         libc::getxattr(
             path.as_ptr(),
