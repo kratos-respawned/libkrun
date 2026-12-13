@@ -250,6 +250,13 @@ int32_t krun_add_disk2(uint32_t ctx_id,
  * Honor VIRTIO_BLK_F_FLUSH, strictly flushing buffers to physical disk.
  */
 #define KRUN_SYNC_FULL 2
+/**
+ * Honor VIRTIO_BLK_F_FLUSH with F_BARRIERFSYNC on macOS: the OS buffers are
+ * flushed and the drive may not write anything that follows ahead of them, so
+ * a power loss can lose the last writes but not reorder them.
+ * On Linux this is the same as full sync.
+ */
+#define KRUN_SYNC_BARRIER 3
 
 /**
  * Adds a disk image to be used as a general partition for the microVM.
