@@ -96,6 +96,7 @@ impl Fs {
             semantics,
             attr_timeout,
             entry_timeout: CACHE_TIMEOUT,
+            cache_policy: passthrough::CachePolicy::Always,
             ..Default::default()
         });
 
