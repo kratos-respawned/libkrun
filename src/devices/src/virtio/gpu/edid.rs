@@ -19,6 +19,7 @@
 use super::display::{EdidParams, PhysicalSize};
 
 const EDID_DATA_LENGTH: usize = 128;
+const DISPLAYID_EXTENSION_TAG: u8 = 0x70;
 const DEFAULT_HORIZONTAL_BLANKING: u16 = 560;
 const DEFAULT_VERTICAL_BLANKING: u16 = 50;
 const DEFAULT_HORIZONTAL_FRONT_PORCH: u16 = 64;
@@ -107,7 +108,9 @@ impl EdidInfo {
     }
 
     pub fn bytes(self) -> Box<[u8]> {
-        let mut edid_box: Box<[u8]> = vec![0; EDID_DATA_LENGTH].into_boxed_slice();
+        let extended = self.wanted_pixel_clock() > MAX_PIXEL_CLOCK;
+        let length = EDID_DATA_LENGTH * if extended { 2 } else { 1 };
+        let mut edid_box: Box<[u8]> = vec![0; length].into_boxed_slice();
         let edid = &mut edid_box[..];
 
         populate_header(edid);
@@ -122,10 +125,57 @@ impl EdidInfo {
         let block1 = &mut edid[72..90];
         populate_display_name(block1);
 
-        calculate_checksum(edid);
+        if extended {
+            edid[126] = 1;
+        }
+        calculate_checksum(&mut edid[..EDID_DATA_LENGTH]);
+
+        if extended {
+            populate_displayid_extension(&mut edid[EDID_DATA_LENGTH..], &self);
+        }
 
         edid_box
     }
+}
+
+// DisplayID 1.3 Type I timing, adapted from ChromiumOS crosvm.
+// Unlike the base EDID DTD, this supports a 24-bit pixel clock.
+fn populate_displayid_extension(ext: &mut [u8], info: &EdidInfo) {
+    assert_eq!(ext.len(), EDID_DATA_LENGTH);
+
+    ext[0] = DISPLAYID_EXTENSION_TAG;
+    // Version, payload size, product type, extension count,
+    // timing block tag, revision, timing payload length.
+    ext[1..8].copy_from_slice(&[0x13, 23, 3, 0, 3, 0, 20]);
+
+    let timing = &mut ext[8..28];
+
+    // Pixel clock in 10 kHz units minus one, stored as 24-bit little-endian.
+    let clock = info.wanted_pixel_clock().saturating_sub(1).min(0x00ff_ffff) as u32;
+    timing[0..3].copy_from_slice(&clock.to_le_bytes()[..3]);
+    timing[3] = 0x88; // Preferred progressive timing.
+
+    // DisplayID Type I dimensions are stored minus one.
+    let encoded = |value: u32| (value.saturating_sub(1) as u16).to_le_bytes();
+
+    timing[4..6].copy_from_slice(&encoded(info.width));
+    timing[6..8].copy_from_slice(&encoded(info.horizontal_blanking as u32));
+    timing[8..10].copy_from_slice(&encoded(info.horizontal_front as u32));
+    timing[10..12].copy_from_slice(&encoded(info.horizontal_sync as u32));
+
+    timing[12..14].copy_from_slice(&encoded(info.height));
+    timing[14..16].copy_from_slice(&encoded(info.vertical_blanking as u32));
+    timing[16..18].copy_from_slice(&encoded(info.vertical_front as u32));
+    timing[18..20].copy_from_slice(&encoded(info.vertical_sync as u32));
+
+    // DisplayID internal checksum, excluding extension tag.
+    let sum = ext[1..28]
+        .iter()
+        .fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+    ext[28] = sum.wrapping_neg();
+
+    // Standard EDID extension block checksum.
+    calculate_checksum(ext);
 }
 
 fn populate_display_name(edid_block: &mut [u8]) {
@@ -342,5 +392,106 @@ const fn gcd(x: u32, y: u32) -> u32 {
     match y {
         0 => x,
         _ => gcd(y, x % y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checksums(edid: &[u8]) {
+        assert_eq!(edid.len(), (usize::from(edid[126]) + 1) * 128);
+        for block in edid.chunks_exact(128) {
+            assert_eq!(block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)), 0);
+        }
+        if edid.len() > 128 {
+            let ext = &edid[128..];
+            assert_eq!(&ext[..8], &[0x70, 0x13, 23, 3, 0, 3, 0, 20]);
+            // Internal DisplayID checksum excludes the extension tag and padding.
+            assert_eq!(ext[1..29].iter().fold(0u8, |s, &b| s.wrapping_add(b)), 0);
+            assert!(ext[29..127].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn high_refresh_displayid_timings() {
+        for (width, height, hz, expected_clock) in [
+            (3840, 2160, 240, 212_160),
+            (3840, 2160, 120, 106_080),
+            (2560, 1440, 240, 97_270),
+            (4095, 4095, 60, 105_820),
+        ] {
+            let params = EdidParams {
+                refresh_rate: hz,
+                ..Default::default()
+            };
+            let edid = EdidInfo::new(width, height, &params).bytes();
+            assert_eq!(edid.len(), 256);
+            checksums(&edid);
+            let t = &edid[136..156];
+            // Decode as Linux DRM does, including the pixel clock's +1.
+            let clock = (u32::from(t[0]) | (u32::from(t[1]) << 8) | (u32::from(t[2]) << 16)) + 1;
+            assert_eq!(clock, expected_clock);
+            assert_eq!(t[3], 0x88); // Preferred, progressive, unspecified aspect ratio.
+            let dimension = |i| u32::from(u16::from_le_bytes([t[i], t[i + 1]])) + 1;
+            assert_eq!((dimension(4), dimension(12)), (width, height));
+            assert_eq!((dimension(6), dimension(14)), (160, 50));
+            assert_eq!((dimension(8), dimension(10)), (48, 32));
+            assert_eq!((dimension(16), dimension(18)), (1, 3));
+            let refresh = f64::from(clock) * 10_000.0
+                / f64::from((width + dimension(6)) * (height + dimension(14)));
+            assert!((refresh - f64::from(hz)).abs() < 0.01, "{refresh} Hz");
+            // Preserve the base DTD as a clamped fallback for legacy readers.
+            assert_eq!(u16::from_le_bytes([edid[54], edid[55]]), 65530);
+        }
+    }
+
+    #[test]
+    fn legacy_modes_remain_valid() {
+        for (width, height, refresh_rate) in [
+            (1920, 1080, 60),
+            (1920, 1080, 240),
+            (2560, 1440, 144),
+            (3840, 2160, 60),
+        ] {
+            let params = EdidParams {
+                refresh_rate,
+                ..Default::default()
+            };
+            let edid = EdidInfo::new(width, height, &params).bytes();
+            assert_eq!(edid.len(), 128, "{width}x{height}@{refresh_rate}");
+            checksums(&edid);
+        }
+    }
+
+    #[test]
+    fn extension_starts_above_legacy_clock_limit() {
+        let mut info = EdidInfo::new(3840, 2160, &EdidParams::default());
+        // Isolate the rounded clock boundary from the blanking selection.
+        info.width = 6553;
+        info.height = 1000;
+        info.horizontal_blanking = 0;
+        info.vertical_blanking = 0;
+        info.refresh_rate = 100;
+        assert_eq!(info.wanted_pixel_clock(), MAX_PIXEL_CLOCK);
+        let legacy = info.bytes();
+        assert_eq!(legacy.len(), 128);
+        checksums(&legacy);
+        info.width += 1;
+        assert_eq!(info.wanted_pixel_clock(), MAX_PIXEL_CLOCK + 10);
+        let extended = info.bytes();
+        assert_eq!(extended.len(), 256);
+        checksums(&extended);
+    }
+
+    #[test]
+    fn displayid_clock_saturates_without_wrapping() {
+        let params = EdidParams {
+            refresh_rate: u32::MAX,
+            ..Default::default()
+        };
+        let edid = EdidInfo::new(3840, 2160, &params).bytes();
+        checksums(&edid);
+        assert_eq!(&edid[136..139], &[0xff, 0xff, 0xff]);
     }
 }

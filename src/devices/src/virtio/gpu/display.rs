@@ -270,8 +270,18 @@ mod tests {
 
     /// The preferred mode in an EDID: (width, height, refresh Hz, width mm, height mm).
     fn preferred_mode(edid: &[u8]) -> (u32, u32, f64, u16, u16) {
-        assert_eq!(edid.len(), 128);
-        assert_eq!(edid.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+        assert!(
+            matches!(edid.len(), 128 | 256),
+            "Unexpected EDID length: {}",
+            edid.len()
+        );
+        for block in edid.chunks_exact(128) {
+            assert_eq!(
+                block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)),
+                0,
+                "Invalid EDID block checksum"
+            );
+        }
         let dtd = &edid[54..72];
         let clock_hz = u16::from_le_bytes([dtd[0], dtd[1]]) as f64 * 10_000.0;
         let hi = |lsb: u8, msb: u8| u32::from(lsb) | (u32::from(msb) << 8);
@@ -281,7 +291,16 @@ mod tests {
         let vblank = hi(dtd[6], dtd[7] & 0xf);
         let width_mm = hi(dtd[12], dtd[14] >> 4) as u16;
         let height_mm = hi(dtd[13], dtd[14] & 0xf) as u16;
-        let refresh = clock_hz / f64::from((width + hblank) * (height + vblank));
+        let refresh = if edid.len() == 256 {
+            let t = &edid[136..156];
+            let clock = (u32::from(t[0]) | (u32::from(t[1]) << 8) | (u32::from(t[2]) << 16)) + 1;
+            let dimension = |i| u32::from(u16::from_le_bytes([t[i], t[i + 1]])) + 1;
+            assert_eq!((dimension(4), dimension(12)), (width, height));
+            f64::from(clock) * 10_000.0
+                / f64::from((width + dimension(6)) * (height + dimension(14)))
+        } else {
+            clock_hz / f64::from((width + hblank) * (height + vblank))
+        };
         (width, height, refresh, width_mm, height_mm)
     }
 
@@ -322,11 +341,30 @@ mod tests {
         let (w, h, hz, ..) = preferred_mode(&display.edid_bytes());
         assert_eq!((w, h), (4095, 2304));
         assert!((hz - 60.0).abs() < 0.5, "{hz} Hz");
-        // Does not fit even with reduced blanking: clamped clock, lower refresh.
+        // Does not fit even with reduced blanking: DisplayID keeps the refresh.
         display.resize(&resize(4095, 4095, 4095, 4095)).unwrap();
         let (w, h, hz, wmm, hmm) = preferred_mode(&display.edid_bytes());
         assert_eq!((w, h, wmm, hmm), (4095, 4095, 4095, 4095));
-        assert!(hz > 30.0 && hz < 60.0, "{hz} Hz");
+        assert!((hz - 60.0).abs() < 0.01, "{hz} Hz");
+    }
+
+    #[test]
+    fn resize_transitions_between_legacy_and_displayid() {
+        let mut display = DisplayInfo::new(1920, 1080);
+        display.edid = DisplayInfoEdid::Generated(EdidParams {
+            refresh_rate: 240,
+            ..Default::default()
+        });
+        assert_eq!(display.edid_bytes().len(), 128);
+        display.resize(&resize(3840, 2160, 600, 340)).unwrap();
+        assert_eq!(display.edid_bytes().len(), 256);
+        let (w, h, hz, wmm, hmm) = preferred_mode(&display.edid_bytes());
+        assert_eq!((w, h, wmm, hmm), (3840, 2160, 600, 340));
+        assert!((hz - 240.0).abs() < 0.01, "{hz} Hz");
+        display.resize(&resize(1920, 1080, 300, 170)).unwrap();
+        assert_eq!(display.edid_bytes().len(), 128);
+        let (_, _, hz, ..) = preferred_mode(&display.edid_bytes());
+        assert!((hz - 240.0).abs() < 0.1, "{hz} Hz");
     }
 
     #[test]
