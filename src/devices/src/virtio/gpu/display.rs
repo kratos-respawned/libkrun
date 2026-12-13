@@ -292,7 +292,7 @@ mod tests {
         let width_mm = hi(dtd[12], dtd[14] >> 4) as u16;
         let height_mm = hi(dtd[13], dtd[14] & 0xf) as u16;
         let refresh = if edid.len() == 256 {
-            let t = &edid[136..156];
+            let t = &edid[151..171];
             let clock = (u32::from(t[0]) | (u32::from(t[1]) << 8) | (u32::from(t[2]) << 16)) + 1;
             let dimension = |i| u32::from(u16::from_le_bytes([t[i], t[i + 1]])) + 1;
             assert_eq!((dimension(4), dimension(12)), (width, height));
