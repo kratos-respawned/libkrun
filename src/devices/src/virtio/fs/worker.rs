@@ -6,7 +6,7 @@ use utils::worker_message::WorkerMessage;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::AtomicI32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
@@ -24,6 +24,7 @@ use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
+use crate::BusWriteAction;
 
 enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
@@ -73,18 +74,79 @@ impl FsServer {
     }
 }
 
-pub struct FsWorker {
-    queues: Vec<Queue>,
-    queue_evts: Vec<Arc<EventFd>>,
+/// Serves one queue. Any number of threads may serve it at once: each pops a
+/// request under the queue lock and handles it without holding the lock.
+pub struct QueueServer {
+    queue: Mutex<Queue>,
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
     allow_idmap: bool,
     shm_region: Option<VirtioShmRegion>,
-    server: FsServer,
-    stop_fd: EventFd,
+    server: Arc<FsServer>,
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
+}
+
+impl QueueServer {
+    fn serve(&self) {
+        loop {
+            let head = {
+                let mut queue = self.queue.lock().unwrap();
+                let head = queue.pop(&self.mem);
+                // Ask for a notification on the next request even while this
+                // one is in flight, so another vCPU can serve it in parallel.
+                let more = queue.enable_notification(&self.mem).unwrap();
+                match head {
+                    Some(head) => head,
+                    None if more => continue,
+                    None => return,
+                }
+            };
+            let reader = Reader::new(&self.mem, head.clone())
+                .map_err(FsError::QueueReader)
+                .unwrap();
+            let writer = Writer::new(&self.mem, head.clone())
+                .map_err(FsError::QueueWriter)
+                .unwrap();
+
+            let len = match self.server.handle_message(
+                reader,
+                writer,
+                self.allow_idmap,
+                &self.shm_region,
+                &self.exit_code,
+                #[cfg(target_os = "macos")]
+                &self.map_sender,
+            ) {
+                Ok(len) => len,
+                Err(e) => {
+                    error!("error handling message: {e:?}");
+                    0
+                }
+            };
+
+            let mut queue = self.queue.lock().unwrap();
+            if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
+                error!("failed to add used elements to the queue: {e:?}");
+            }
+            if queue.needs_notification(&self.mem).unwrap() {
+                self.interrupt.signal_used_queue();
+            }
+        }
+    }
+}
+
+impl BusWriteAction for QueueServer {
+    fn execute(&self) {
+        self.serve();
+    }
+}
+
+pub struct FsWorker {
+    queues: Vec<Arc<QueueServer>>,
+    queue_evts: Vec<Arc<EventFd>>,
+    stop_fd: EventFd,
 }
 
 impl FsWorker {
@@ -127,19 +189,32 @@ impl FsWorker {
                 virtual_entries,
             ))),
         };
+        let server = Arc::new(server);
+        let queues = queues
+            .into_iter()
+            .map(|queue| {
+                Arc::new(QueueServer {
+                    queue: Mutex::new(queue),
+                    interrupt: interrupt.clone(),
+                    mem: mem.clone(),
+                    allow_idmap,
+                    shm_region: shm_region.clone(),
+                    server: server.clone(),
+                    exit_code: exit_code.clone(),
+                    #[cfg(target_os = "macos")]
+                    map_sender: map_sender.clone(),
+                })
+            })
+            .collect();
         Ok(Self {
             queues,
             queue_evts,
-            interrupt,
-            mem,
-            allow_idmap,
-            shm_region,
-            server,
             stop_fd,
-            exit_code,
-            #[cfg(target_os = "macos")]
-            map_sender,
         })
+    }
+
+    pub fn request_queue(&self) -> Arc<QueueServer> {
+        self.queues[REQ_INDEX].clone()
     }
 
     pub fn run(self) -> thread::JoinHandle<()> {
@@ -211,56 +286,6 @@ impl FsWorker {
         if let Err(e) = self.queue_evts[queue_index].read() {
             error!("Failed to get queue event: {e:?}");
         }
-
-        loop {
-            self.queues[queue_index]
-                .disable_notification(&self.mem)
-                .unwrap();
-
-            self.process_queue(queue_index);
-
-            if !self.queues[queue_index]
-                .enable_notification(&self.mem)
-                .unwrap()
-            {
-                break;
-            }
-        }
-    }
-
-    fn process_queue(&mut self, queue_index: usize) {
-        let queue = &mut self.queues[queue_index];
-        while let Some(head) = queue.pop(&self.mem) {
-            let reader = Reader::new(&self.mem, head.clone())
-                .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
-
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                self.allow_idmap,
-                &self.shm_region,
-                &self.exit_code,
-                #[cfg(target_os = "macos")]
-                &self.map_sender,
-            ) {
-                Ok(len) => len,
-                Err(e) => {
-                    error!("error handling message: {e:?}");
-                    0
-                }
-            };
-
-            if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
-                error!("failed to add used elements to the queue: {e:?}");
-            }
-
-            if queue.needs_notification(&self.mem).unwrap() {
-                self.interrupt.signal_used_queue();
-            }
-        }
+        self.queues[queue_index].serve();
     }
 }

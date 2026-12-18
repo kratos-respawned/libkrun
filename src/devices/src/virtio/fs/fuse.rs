@@ -531,6 +531,10 @@ pub const FUSE_COMPAT_22_INIT_OUT_SIZE: u32 = 24;
 /// Object is a submount root
 pub const ATTR_SUBMOUNT: u32 = 1;
 
+/// Tug's guest kernel only: the file's mtime comes from a write of this guest, so the pages
+/// the guest kept from that write are still the file's content.
+pub const ATTR_OWN_WRITE: u32 = 1 << 31;
+
 /// Kill suid and sgid if executable
 pub const OPEN_KILL_SUIDGID: u32 = 1;
 
@@ -631,18 +635,25 @@ impl From<bindings::statvfs64> for Kstatfs {
         }
     }
 }
+// macOS counts statvfs blocks in units of its 1 MiB I/O size to fit them in 32 bits. Linux programs
+// take f_bsize as the block size and size direct I/O by it, so report 4 KiB blocks.
+#[cfg(target_os = "macos")]
+const BLOCK_SIZE: u64 = 4096;
+
 #[cfg(target_os = "macos")]
 impl From<bindings::statvfs64> for Kstatfs {
     fn from(st: bindings::statvfs64) -> Self {
+        let scale = (st.f_frsize as u64 / BLOCK_SIZE).max(1);
+        let block_size = (st.f_frsize as u64 / scale) as u32;
         Kstatfs {
-            blocks: st.f_blocks as u64,
-            bfree: st.f_bfree as u64,
-            bavail: st.f_bavail as u64,
+            blocks: st.f_blocks as u64 * scale,
+            bfree: st.f_bfree as u64 * scale,
+            bavail: st.f_bavail as u64 * scale,
             files: st.f_files as u64,
             ffree: st.f_ffree as u64,
-            bsize: st.f_bsize as u32,
+            bsize: block_size,
             namelen: st.f_namemax as u32,
-            frsize: st.f_frsize as u32,
+            frsize: block_size,
             ..Default::default()
         }
     }

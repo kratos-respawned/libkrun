@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::{ActivateResult, InterruptTransport, Queue};
 use crate::virtio::AsAny;
+use crate::BusWriteAction;
 use utils::eventfd::EventFd;
 use vm_memory::GuestMemoryMmap;
 
@@ -162,6 +163,12 @@ pub trait VirtioDevice: AsAny + Send {
 
     /// Get base and size of the SHM region
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
+        None
+    }
+
+    /// Work that serves a queue in the notifying vCPU thread, instead of
+    /// signalling the queue event to a worker.
+    fn queue_action(&mut self, _queue_index: u32) -> Option<Arc<dyn BusWriteAction>> {
         None
     }
 }

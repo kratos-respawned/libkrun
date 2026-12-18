@@ -5,9 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::super::Queue as VirtQueue;
-use super::muxer::{push_packet, MuxerRx, ProxyMap};
-use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
-use super::packet::VsockPacket;
+use super::muxer::{deliver_waiting, push_packet, MuxerRx, ProxyMap};
+use super::muxer_rxq::MuxerRxQ;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
 use super::tsi_stream::TsiStreamProxy;
 
@@ -67,26 +66,7 @@ impl MuxerThread {
     fn drain_rxq(&self) -> bool {
         let mut queue = self.queue.lock().unwrap();
         let mut rxq = self.rxq.lock().unwrap();
-        let mut drained = false;
-
-        while let Some(rx) = rxq.pop() {
-            if let Some(head) = queue.pop(&self.mem) {
-                if let Ok(mut pkt) = VsockPacket::from_rx_virtq_head(&head) {
-                    rx_to_pkt(self.cid, rx, &mut pkt);
-                    if let Err(e) =
-                        queue.add_used(&self.mem, head.index, pkt.hdr().len() as u32 + pkt.len())
-                    {
-                        error!("failed to add used elements to the queue: {e:?}");
-                    }
-                    drained = true;
-                }
-            } else {
-                rxq.push(rx);
-                break;
-            }
-        }
-
-        drained
+        deliver_waiting(self.cid, &mut rxq, &mut queue, &self.mem)
     }
 
     fn send_credit_request(&self, credit_rx: MuxerRx) {
