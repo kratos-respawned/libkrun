@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use vm_memory::ByteValued;
 
@@ -29,6 +30,9 @@ use super::fuse::*;
 use super::{FsError as Error, Result};
 use crate::virtio::VirtioShmRegion;
 
+// A name the guest found missing stays missing for this long without asking
+// again, which saves the second LOOKUP of every stat() then create().
+const NEGATIVE_ENTRY_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_BUFFER_SIZE: u32 = 1 << 20;
 const BUFFER_HEADER_SIZE: u32 = 0x1000;
 const DIRENT_PADDING: [u8; 8] = [0; 8];
@@ -204,6 +208,13 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                let missing = Entry {
+                    entry_timeout: NEGATIVE_ENTRY_TIMEOUT,
+                    ..Entry::without_attributes()
+                };
+                reply_ok(Some(EntryOut::from(missing)), None, in_header.unique, w)
+            }
             Err(e) => reply_error(e, in_header.unique, w),
         }
     }
@@ -232,11 +243,12 @@ impl<F: FileSystem + Sync> Server<F> {
             .getattr(Context::from(in_header), in_header.nodeid.into(), handle)
         {
             Ok((st, timeout)) => {
+                let flags = self.fs.attr_flags(in_header.nodeid.into(), &st);
                 let out = AttrOut {
                     attr_valid: timeout.as_secs(),
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
-                    attr: st.into(),
+                    attr: Attr::with_flags(st, flags),
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }

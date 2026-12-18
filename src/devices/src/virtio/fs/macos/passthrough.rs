@@ -15,10 +15,10 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{bounded, unbounded, Sender};
 use nix::errno::Errno;
 use utils::worker_message::WorkerMessage;
 
@@ -35,6 +35,11 @@ use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
+
+/// The owner reported for the Mac user's own files: the guest treats them as
+/// belonging to whichever process accesses them.
+const ACCESSOR_ID: u32 = u32::MAX - 1;
+static MAC_USER: LazyLock<u32> = LazyLock::new(|| unsafe { libc::geteuid() });
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
 
 const MACOS_XATTR_PREFIX: &[u8] = b"com.apple.";
@@ -56,6 +61,105 @@ struct InodeData {
     dev: i32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
+    owner: Mutex<Option<OwnerOverride>>,
+    opened_mtime: Mutex<Option<(i64, i64)>>,
+    written_mtime: Mutex<Option<(i64, i64)>>,
+    entries_changed: AtomicBool,
+    entry_group: Mutex<Option<EntryGroup>>,
+}
+
+/// What a directory gives its new entries, as last read from the Mac.
+struct EntryGroup {
+    read_at: Instant,
+    gid: u32,
+    inherited: bool,
+}
+
+/// The owner and mode last read from the override xattr, valid while the
+/// file's ctime stays the same: every write to an xattr moves ctime.
+struct OwnerOverride {
+    ctime: (i64, i64),
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: Option<u32>,
+}
+
+impl InodeData {
+    fn apply_owner(&self, file: &InodeHandle, st: &mut bindings::stat64) -> io::Result<()> {
+        let ctime = (st.st_ctime, st.st_ctime_nsec);
+        // An entry the guest added or removed moved this directory's ctime, not its owner.
+        let by_guest = self.entries_changed.swap(false, Ordering::AcqRel);
+        let mut owner = self.owner.lock().unwrap();
+        let (uid, gid, mode) = match owner.as_mut() {
+            Some(cached) if cached.ctime == ctime || by_guest => {
+                cached.ctime = ctime;
+                (cached.uid, cached.gid, cached.mode)
+            }
+            _ => {
+                let (uid, gid, mode) = match file {
+                    InodeHandle::Fd(fd) => get_xattr_fstat(*fd, *st)?,
+                    InodeHandle::Path(path) => get_xattr_lstat(path, *st)?,
+                };
+                *owner = Some(OwnerOverride {
+                    ctime,
+                    uid,
+                    gid,
+                    mode,
+                });
+                (uid, gid, mode)
+            }
+        };
+        stat_xattr_common(st, uid, gid, mode)?;
+        Ok(())
+    }
+
+    fn remember_no_override(&self, st: &mut bindings::stat64) {
+        *self.owner.lock().unwrap() = Some(OwnerOverride {
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+            uid: None,
+            gid: None,
+            mode: None,
+        });
+        let _ = stat_xattr_common(st, None, None, None);
+    }
+
+    // A write moves mtime and ctime. Both are read right after it, so the guest keeps the pages
+    // it wrote and the owner it knew for as long as nothing else touches the file. A change a Mac
+    // program makes between the write and this fstat() is taken for the guest's own until the
+    // file's times move again; tugd reports every such change to the guest as well.
+    fn wrote(&self, fd: RawFd) {
+        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+            return;
+        }
+        let st = unsafe { st.assume_init() };
+        *self.written_mtime.lock().unwrap() = Some((st.st_mtime, st.st_mtime_nsec));
+        if let Some(owner) = self.owner.lock().unwrap().as_mut() {
+            owner.ctime = (st.st_ctime, st.st_ctime_nsec);
+        }
+    }
+
+    fn unchanged_since_last_open(&self, st: &bindings::stat64) -> bool {
+        let mtime = (st.st_mtime, st.st_mtime_nsec);
+        let previous = self.opened_mtime.lock().unwrap().replace(mtime);
+        previous == Some(mtime) || self.holds_guest_write(st)
+    }
+
+    fn holds_guest_write(&self, st: &bindings::stat64) -> bool {
+        *self.written_mtime.lock().unwrap() == Some((st.st_mtime, st.st_mtime_nsec))
+    }
+
+    fn remember_owner(&self, st: &mut bindings::stat64, uid: u32, gid: u32, mode: u32) {
+        *self.owner.lock().unwrap() = Some(OwnerOverride {
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+            uid: Some(uid),
+            gid: Some(gid),
+            mode: Some(mode),
+        });
+        st.st_uid = uid;
+        st.st_gid = gid;
+        st.st_mode = mode as u16;
+    }
 }
 
 enum InodeHandle {
@@ -153,8 +257,21 @@ impl DirStream {
 
 struct HandleData {
     inode: Inode,
-    file: RwLock<File>,
+    node: Arc<InodeData>,
+    file: OnceLock<RwLock<File>>,
     dirstream: Mutex<DirStream>,
+}
+
+impl HandleData {
+    // A directory is opened on the Mac when the guest first reads it. The guest keeps listings,
+    // so most opendir() calls never read, and open() is the Mac's slowest call here.
+    fn opened(&self, fs: &PassthroughFs) -> io::Result<&RwLock<File>> {
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        let file = fs.open_inode(self.inode, libc::O_RDONLY)?;
+        Ok(self.file.get_or_init(|| RwLock::new(file)))
+    }
 }
 
 fn ebadf() -> io::Error {
@@ -197,6 +314,12 @@ fn get_xattr_common(buf: &[u8]) -> io::Result<(Option<u32>, Option<u32>, Option<
     Ok((uid, gid, mode))
 }
 
+// Reading an xattr that is not there costs APFS several times what listing the names does.
+fn may_hold_override(listed: isize, names: &[u8]) -> bool {
+    let key = &XATTR_KEY[..XATTR_KEY.len() - 1];
+    listed < 0 || names[..listed as usize].split(|c| *c == 0).any(|name| name == key)
+}
+
 fn get_xattr_fstat(
     fd: RawFd,
     st: bindings::stat64,
@@ -207,6 +330,12 @@ fn get_xattr_fstat(
     } else {
         0
     };
+    let mut names = [0u8; 512];
+    let listed =
+        unsafe { libc::flistxattr(fd, names.as_mut_ptr() as *mut i8, names.len(), options) };
+    if !may_hold_override(listed, &names) {
+        return Ok((None, None, None));
+    }
     let res = unsafe {
         libc::fgetxattr(
             fd,
@@ -237,6 +366,18 @@ fn get_xattr_lstat(
     } else {
         0
     };
+    let mut names = [0u8; 512];
+    let listed = unsafe {
+        libc::listxattr(
+            path.as_ptr(),
+            names.as_mut_ptr() as *mut i8,
+            names.len(),
+            options,
+        )
+    };
+    if !may_hold_override(listed, &names) {
+        return Ok((None, None, None));
+    }
     let res = unsafe {
         libc::getxattr(
             path.as_ptr(),
@@ -276,7 +417,10 @@ fn set_xattr_stat(
     owner: Option<(u32, u32)>,
     mode: Option<u32>,
 ) -> io::Result<()> {
-    let st = st.unwrap_or(istat(ctx, PermissionSemantics::LinuxComplete, file, true)?);
+    let st = match st {
+        Some(st) => st,
+        None => istat(ctx, PermissionSemantics::LinuxComplete, file, true)?,
+    };
     let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         libc::XATTR_NOFOLLOW
     } else {
@@ -375,6 +519,75 @@ fn set_host_stat(
     Ok(())
 }
 
+// The Mac user's files keep their mode on the Mac, and a chown of them is
+// accepted without being kept: their owner is whoever accesses them. Files
+// with an owner in the override xattr keep using it.
+fn set_complete_stat(
+    ctx: &Context,
+    file: &InodeHandle,
+    st: Option<bindings::stat64>,
+    owner: Option<(u32, u32)>,
+    mode: Option<u32>,
+) -> io::Result<()> {
+    let st = match st {
+        Some(st) => st,
+        None => istat(ctx, PermissionSemantics::LinuxComplete, file, true)?,
+    };
+    let macs = st.st_uid == *MAC_USER || st.st_uid == ACCESSOR_ID;
+    let (uid, gid, recorded_mode) = match file {
+        InodeHandle::Fd(fd) => get_xattr_fstat(*fd, st)?,
+        InodeHandle::Path(c_path) => get_xattr_lstat(c_path, st)?,
+    };
+    if uid.is_some() || gid.is_some() || !macs {
+        return set_xattr_stat(ctx, file, Some(st), owner, mode);
+    }
+    match mode {
+        Some(mode) if st.st_mode & libc::S_IFMT != libc::S_IFLNK => {
+            let directory = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            set_mac_mode(ctx, file, st, directory, mode & 0o7777, recorded_mode.is_some())
+        }
+        _ => Ok(()),
+    }
+}
+
+// The Mac user needs the owner's bits to do what a container's root may do
+// regardless of the mode, so a mode without them is kept in the xattr instead.
+fn set_mac_mode(
+    ctx: &Context,
+    file: &InodeHandle,
+    st: bindings::stat64,
+    directory: bool,
+    mode: u32,
+    recorded: bool,
+) -> io::Result<()> {
+    let owner_bits = if directory { 0o700 } else { 0o600 };
+    if st.st_mode as u32 & 0o7777 != mode | owner_bits {
+        set_host_stat(file, None, Some(mode | owner_bits))?;
+    }
+    if mode & owner_bits != owner_bits {
+        set_xattr_stat(ctx, file, Some(st), None, Some(mode))
+    } else if recorded {
+        remove_override(file)
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_override(file: &InodeHandle) -> io::Result<()> {
+    let res = match file {
+        InodeHandle::Path(path) => unsafe {
+            libc::removexattr(path.as_ptr(), XATTR_KEY.as_ptr() as *const i8, 0)
+        },
+        InodeHandle::Fd(fd) => unsafe {
+            libc::fremovexattr(*fd, XATTR_KEY.as_ptr() as *const i8, 0)
+        },
+    };
+    if res < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR) {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 fn set_stat(
     ctx: &Context,
     semantics: PermissionSemantics,
@@ -384,7 +597,7 @@ fn set_stat(
     mode: Option<u32>,
 ) -> io::Result<()> {
     match semantics {
-        PermissionSemantics::LinuxComplete => set_xattr_stat(ctx, file, st, owner, mode),
+        PermissionSemantics::LinuxComplete => set_complete_stat(ctx, file, st, owner, mode),
         PermissionSemantics::LinuxSimplified => set_host_stat(file, owner, mode),
     }
 }
@@ -395,11 +608,16 @@ fn stat_xattr_common(
     gid: Option<u32>,
     mode: Option<u32>,
 ) -> io::Result<bindings::stat64> {
-    if let Some(uid) = uid {
-        st.st_uid = uid;
+    let macs = st.st_uid == *MAC_USER;
+    match uid {
+        Some(uid) => st.st_uid = uid,
+        None if macs => st.st_uid = ACCESSOR_ID,
+        None => {}
     }
-    if let Some(gid) = gid {
-        st.st_gid = gid;
+    match gid {
+        Some(gid) => st.st_gid = gid,
+        None if macs => st.st_gid = ACCESSOR_ID,
+        None => {}
     }
     if let Some(mode) = mode {
         if mode as u16 & libc::S_IFMT == 0 {
@@ -477,6 +695,16 @@ fn lstat(
         }
     } else {
         Err(linux_error(io::Error::last_os_error()))
+    }
+}
+
+// The Mac removed the file behind an inode. ESTALE makes the guest look its
+// name up again, as it does for NFS, instead of failing with a stale answer.
+fn stale_if_gone(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        linux_error(io::Error::from_raw_os_error(libc::ESTALE))
+    } else {
+        error
     }
 }
 
@@ -649,6 +877,7 @@ pub struct PassthroughFs {
 
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
+    released: Sender<Arc<HandleData>>,
 
     map_windows: Mutex<HashMap<u64, u64>>,
 
@@ -677,12 +906,18 @@ impl PassthroughFs {
 
         unsafe { libc::close(fd) };
 
+        let (released, to_close) = bounded::<Arc<HandleData>>(4096);
+        std::thread::Builder::new()
+            .name("fs closer".into())
+            .spawn(move || to_close.iter().for_each(drop))?;
+
         Ok(PassthroughFs {
             inodes: RwLock::new(MultikeyBTreeMap::new()),
             inode_alloc,
 
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            released,
 
             map_windows: Mutex::new(HashMap::new()),
 
@@ -773,7 +1008,7 @@ impl PassthroughFs {
             InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
         };
         if fd < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
+            return Err(stale_if_gone(linux_error(io::Error::last_os_error())));
         }
 
         // Safe because we just opened this fd.
@@ -810,7 +1045,7 @@ impl PassthroughFs {
         // stream or a stream that has been rewound. If that's the case, make sure
         // the cache will be refreshed.
         if offset == 0 && ds.ready {
-            let fd = data.file.write().unwrap().as_raw_fd();
+            let fd = data.opened(self)?.write().unwrap().as_raw_fd();
             unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
             ds.entries.clear();
             ds.ready = false;
@@ -818,7 +1053,8 @@ impl PassthroughFs {
 
         if !ds.ready {
             // Fill the cache on first call
-            if let Err(e) = ds.fill_from_fd(data.file.write().unwrap().as_raw_fd()) {
+            let fd = data.opened(self)?.write().unwrap().as_raw_fd();
+            if let Err(e) = ds.fill_from_fd(fd) {
                 if ds.entries.is_empty() {
                     return Err(e);
                 }
@@ -860,38 +1096,53 @@ impl PassthroughFs {
         inode: Inode,
         kill_priv: bool,
         flags: u32,
+        directory: bool,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
+        let node = self.inodes.read().unwrap().get(&inode).cloned();
+        let node = node.ok_or_else(ebadf)?;
+        let file = OnceLock::new();
 
-        let file = RwLock::new(self.open_inode(inode, flags)?);
+        let unchanged = if directory {
+            let ihandle = self.inode_to_handle(inode, true)?;
+            let st = istat(ctx, self.cfg.semantics, &ihandle, true).map_err(stale_if_gone)?;
+            node.unchanged_since_last_open(&st)
+        } else {
+            let opened = self.open_inode(inode, flags)?;
+            let fd = opened.as_raw_fd();
+            let _ = file.set(RwLock::new(opened));
 
-        // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
-        if (flags & libc::O_TRUNC) != 0 && kill_priv {
-            let fd = file.read().unwrap().as_raw_fd();
-            let ihandle = InodeHandle::Fd(fd);
+            // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
+            if (flags & libc::O_TRUNC) != 0 && kill_priv {
+                let ihandle = InodeHandle::Fd(fd);
 
-            remove_security_capability(&ihandle);
+                remove_security_capability(&ihandle);
 
-            if let Ok(st) = fstat(ctx, self.cfg.semantics, fd, false) {
-                let new_mode = clear_suid_sgid(st.st_mode as u32);
-                if new_mode != st.st_mode as u32 {
-                    if let Err(err) = set_stat(
-                        ctx,
-                        self.cfg.semantics,
-                        &ihandle,
-                        Some(st),
-                        None,
-                        Some(new_mode),
-                    ) {
-                        error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                if let Ok(st) = fstat(ctx, self.cfg.semantics, fd, false) {
+                    let new_mode = clear_suid_sgid(st.st_mode as u32);
+                    if new_mode != st.st_mode as u32 {
+                        if let Err(err) = set_stat(
+                            ctx,
+                            self.cfg.semantics,
+                            &ihandle,
+                            Some(st),
+                            None,
+                            Some(new_mode),
+                        ) {
+                            error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                        }
                     }
                 }
             }
-        }
 
+            fstat(ctx, self.cfg.semantics, fd, true)
+                .map(|st| node.unchanged_since_last_open(&st))
+                .unwrap_or(false)
+        };
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
+            node,
             file,
             dirstream: Mutex::new(DirStream::new()),
         };
@@ -901,11 +1152,13 @@ impl PassthroughFs {
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
             // We only set the direct I/O option on files.
-            CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, flags & libc::O_DIRECTORY == 0),
+            CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, !directory),
             CachePolicy::Always => {
-                if flags & libc::O_DIRECTORY == 0 {
-                    opts |= OpenOptions::KEEP_CACHE;
-                } else {
+                // Within the attribute timeout the guest does not know yet that the
+                // Mac changed the file, so drop what it cached whenever mtime moved
+                // for another reason than the guest's own write.
+                opts.set(OpenOptions::KEEP_CACHE, unchanged);
+                if directory {
                     opts |= OpenOptions::CACHE_DIR;
                 }
             }
@@ -920,9 +1173,11 @@ impl PassthroughFs {
 
         if let btree_map::Entry::Occupied(e) = handles.entry(handle) {
             if e.get().inode == inode {
-                // We don't need to close the file here because that will happen automatically when
-                // the last `Arc` is dropped.
-                e.remove();
+                let file = e.remove();
+                drop(handles);
+                // Closing a file that was written takes APFS 7 to 20 us, which the vCPU that
+                // released it need not wait for. With the closer behind, close here.
+                let _ = self.released.try_send(file);
                 return Ok(());
             }
         }
@@ -930,14 +1185,99 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
+    fn entries_changed(&self, directory: Inode) {
+        if let Some(data) = self.inodes.read().unwrap().get(&directory) {
+            data.entries_changed.store(true, Ordering::Release);
+        }
+    }
+
+    fn inode_for(&self, st: &bindings::stat64) -> Arc<InodeData> {
+        let altkey = InodeAltKey {
+            ino: st.st_ino,
+            dev: st.st_dev,
+        };
+        // The reference is taken under the lock, or a concurrent forget can drop the inode in
+        // between. A miss is checked again under the write lock: inserting a second inode for the
+        // same file would remove the first one, which another lookup has already handed out.
+        let found = |inodes: &MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>| {
+            inodes.get_alt(&altkey).map(|data| {
+                // Matches with the release store in `forget`.
+                data.refcount.fetch_add(1, Ordering::Acquire);
+                data.clone()
+            })
+        };
+        if let Some(data) = found(&self.inodes.read().unwrap()) {
+            return data;
+        }
+        let mut inodes = self.inodes.write().unwrap();
+        if let Some(data) = found(&inodes) {
+            return data;
+        }
+        let inode = self.inode_alloc.next();
+        let data = Arc::new(InodeData {
+            inode,
+            ino: st.st_ino,
+            dev: st.st_dev,
+            refcount: AtomicU64::new(1),
+            unlinked_fd: AtomicI64::new(-1),
+            owner: Mutex::new(None),
+            opened_mtime: Mutex::new(None),
+            written_mtime: Mutex::new(None),
+            entries_changed: AtomicBool::new(false),
+            entry_group: Mutex::new(None),
+        });
+        inodes.insert(inode, altkey, data.clone());
+        data
+    }
+
+    fn stat_with_owner(
+        &self,
+        ctx: &Context,
+        inode: Inode,
+        file: &InodeHandle,
+    ) -> io::Result<bindings::stat64> {
+        if !matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
+            return istat(ctx, self.cfg.semantics, file, false);
+        }
+        let mut st = istat(ctx, self.cfg.semantics, file, true)?;
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        data.ok_or_else(ebadf)?.apply_owner(file, &mut st)?;
+        Ok(st)
+    }
+
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let ihandle = self.inode_to_handle(inode, true)?;
-        let st = match ihandle {
-            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)?,
-            InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
-        };
+        let st = self
+            .stat_with_owner(ctx, inode, &ihandle)
+            .map_err(stale_if_gone)?;
 
         Ok((st, self.cfg.attr_timeout))
+    }
+
+    // Like Linux, a directory with the set-group-ID bit gives new entries its group. The
+    // answer is kept for as long as the guest keeps attributes, so a run of creates in one
+    // directory asks the Mac once.
+    fn group_for_new_entry(&self, ctx: &Context, parent: Inode) -> io::Result<(u32, bool)> {
+        let data = self.inodes.read().unwrap().get(&parent).cloned();
+        let data = data.ok_or_else(ebadf)?;
+        let mut kept = data.entry_group.lock().unwrap();
+        let fresh = kept
+            .as_ref()
+            .filter(|group| group.read_at.elapsed() < self.cfg.attr_timeout);
+        let (gid, inherited) = match fresh {
+            Some(group) => (group.gid, group.inherited),
+            None => {
+                let (st, _) = self.do_getattr(ctx, parent)?;
+                let inherited = st.st_mode & libc::S_ISGID != 0;
+                *kept = Some(EntryGroup {
+                    read_at: Instant::now(),
+                    gid: st.st_gid,
+                    inherited,
+                });
+                (st.st_gid, inherited)
+            }
+        };
+        Ok(if inherited { (gid, true) } else { (ctx.gid, false) })
     }
 
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
@@ -1021,6 +1361,7 @@ impl PassthroughFs {
         }
 
         if res == 0 {
+            self.entries_changed(parent);
             if let Some(unlinked_fd) = unlinked_fd {
                 match self.store_unlinked_fd(&ctx, unlinked_fd) {
                     // The tracked inode took ownership of the fd.
@@ -1056,6 +1397,10 @@ impl PassthroughFs {
         extensions: Extensions,
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
+        let gid = match self.group_for_new_entry(&ctx, parent)? {
+            (ACCESSOR_ID, _) => ctx.gid,
+            (gid, _) => gid,
+        };
 
         let fd = unsafe {
             libc::open(
@@ -1081,7 +1426,7 @@ impl PassthroughFs {
                 &ctx,
                 &ihandle,
                 None,
-                Some((ctx.uid, ctx.gid)),
+                Some((ctx.uid, gid)),
                 Some(mode & !umask),
             ) {
                 unsafe { libc::close(fd) };
@@ -1376,6 +1721,11 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
+                owner: Mutex::new(None),
+                opened_mtime: Mutex::new(None),
+            written_mtime: Mutex::new(None),
+            entries_changed: AtomicBool::new(false),
+                entry_group: Mutex::new(None),
             }),
         );
 
@@ -1433,7 +1783,8 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let c_path = self.name_to_path(parent, name)?;
-        let st = lstat(&ctx, self.cfg.semantics, &c_path, false)?;
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        let mut st = lstat(&ctx, self.cfg.semantics, &c_path, complete)?;
 
         debug!(
             "lookup: inode={} path={}",
@@ -1450,41 +1801,16 @@ impl FileSystem for PassthroughFs {
             attr_flags |= fuse::ATTR_SUBMOUNT;
         }
 
-        let altkey = InodeAltKey {
-            ino: st.st_ino,
-            dev: st.st_dev,
-        };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                },
-                Arc::new(InodeData {
-                    inode,
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    refcount: AtomicU64::new(1),
-                    unlinked_fd: AtomicI64::new(-1),
-                }),
-            );
-
-            inode
-        };
+        let data = self.inode_for(&st);
+        if data.holds_guest_write(&st) {
+            attr_flags |= fuse::ATTR_OWN_WRITE;
+        }
+        if complete {
+            data.apply_owner(&InodeHandle::Path(c_path), &mut st)?;
+        }
 
         Ok(Entry {
-            inode,
+            inode: data.inode,
             generation: 0,
             attr: st,
             attr_flags,
@@ -1513,7 +1839,7 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(&ctx, inode, false, flags | libc::O_DIRECTORY as u32)
+        self.do_open(&ctx, inode, false, flags, true)
     }
 
     fn releasedir(
@@ -1537,29 +1863,54 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<Entry> {
         let c_path = self.name_to_path(parent, name)?;
 
-        let (host_mode, complete) = match self.cfg.semantics {
-            PermissionSemantics::LinuxComplete => (0o700, true),
-            PermissionSemantics::LinuxSimplified => ((mode & !umask) as u16, false),
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        let (gid, inherit) = if complete {
+            self.group_for_new_entry(&ctx, parent)?
+        } else {
+            (ctx.gid, false)
+        };
+        let setgid = if inherit { libc::S_ISGID as u32 } else { 0 };
+        let keeps_group = complete && inherit && gid != ACCESSOR_ID;
+        let host_mode = if keeps_group {
+            0o700
+        } else {
+            ((mode & !umask | 0o700) & 0o777) as u16
         };
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
         if res == 0 {
+            self.entries_changed(parent);
             let ihandle = InodeHandle::Path(c_path);
             // Set security context
             if let Some(secctx) = extensions.secctx {
                 set_secctx(&ihandle, secctx, false)?
             };
 
-            if complete {
-                set_stat(
+            if keeps_group {
+                set_xattr_stat(
                     &ctx,
-                    self.cfg.semantics,
                     &ihandle,
                     None,
-                    Some((ctx.uid, ctx.gid)),
-                    Some(mode & !umask),
+                    Some((ctx.uid, gid)),
+                    Some(mode & !umask | setgid),
                 )?;
+            } else if complete {
+                let wanted = (mode & !umask | setgid) & 0o7777;
+                let mut st = istat(&ctx, self.cfg.semantics, &ihandle, true)?;
+                if st.st_mode as u32 & 0o7777 == wanted {
+                    let data = self.inode_for(&st);
+                    data.remember_no_override(&mut st);
+                    return Ok(Entry {
+                        inode: data.inode,
+                        generation: 0,
+                        attr: st,
+                        attr_flags: 0,
+                        attr_timeout: self.cfg.attr_timeout,
+                        entry_timeout: self.cfg.entry_timeout,
+                    });
+                }
+                set_mac_mode(&ctx, &ihandle, st, true, wanted, false)?;
             }
             self.lookup(ctx, parent, name)
         } else {
@@ -1633,7 +1984,7 @@ impl FileSystem for PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(&ctx, inode, kill_priv, flags)
+        self.do_open(&ctx, inode, kill_priv, flags, false)
     }
 
     fn release(
@@ -1663,45 +2014,75 @@ impl FileSystem for PassthroughFs {
         let c_path = self.name_to_path(parent, name)?;
 
         let flags = self.parse_open_flags(flags as i32);
-        let (host_mode, complete) = match self.cfg.semantics {
-            PermissionSemantics::LinuxComplete => {
-                let mode = if (flags & libc::O_DIRECTORY) != 0 {
-                    0o700
-                } else {
-                    0o600
-                };
-                (mode, true)
-            }
-            PermissionSemantics::LinuxSimplified => (mode & !(umask & 0o777), false),
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        let (gid, inherit) = if complete {
+            self.group_for_new_entry(&ctx, parent)?
+        } else {
+            (ctx.gid, false)
+        };
+        let keeps_group = complete && inherit && gid != ACCESSOR_ID;
+        let wanted = mode & !(umask & 0o777) & 0o7777;
+        let host_mode = if keeps_group {
+            0o600
+        } else {
+            (wanted | 0o600) & 0o777
         };
 
         // Safe because this doesn't modify any memory and we check the return value. We don't
         // really check `flags` because if the kernel can't handle poorly specified flags then we
         // have much bigger problems.
-        let fd = unsafe {
+        let mut fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                flags | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 host_mode,
             )
         };
+        // The guest can ask to create a file it has not seen the Mac make, which keeps its owner and mode.
+        let created = fd >= 0;
+        if !created
+            && flags & libc::O_EXCL == 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
+        {
+            fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    (flags & !libc::O_CREAT) | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+        }
         if fd < 0 {
             return Err(linux_error(io::Error::last_os_error()));
         }
+        if created {
+            self.entries_changed(parent);
+        }
         let ihandle = InodeHandle::Fd(fd);
 
-        if complete {
-            if let Err(e) = set_stat(
+        let mut as_asked = None;
+        let written = if !created || !complete {
+            Ok(())
+        } else if keeps_group {
+            set_xattr_stat(
                 &ctx,
-                self.cfg.semantics,
                 &ihandle,
                 None,
-                Some((ctx.uid, ctx.gid)),
+                Some((ctx.uid, gid)),
                 Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
-            ) {
-                unsafe { libc::close(fd) };
-                return Err(e);
-            }
+            )
+        } else {
+            fstat(&ctx, self.cfg.semantics, fd, true).and_then(|st| {
+                if st.st_mode as u32 & 0o7777 == wanted {
+                    as_asked = Some(st);
+                    Ok(())
+                } else {
+                    set_mac_mode(&ctx, &ihandle, st, false, wanted, false)
+                }
+            })
+        };
+        if let Err(e) = written {
+            unsafe { libc::close(fd) };
+            return Err(e);
         }
 
         // Set security context
@@ -1717,13 +2098,41 @@ impl FileSystem for PassthroughFs {
         }
 
         // Safe because we just opened this fd.
-        let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
+        let file = OnceLock::from(RwLock::new(unsafe { File::from_raw_fd(fd) }));
 
-        let entry = self.lookup(ctx, parent, name)?;
+        // The owner and mode were just written, so the entry needs no lookup.
+        let plain = !keeps_group && wanted & 0o600 == 0o600;
+        let (entry, node) = if created && complete && (plain || keeps_group && is_valid_owner(Some((ctx.uid, gid)))) {
+            let mut st = match as_asked {
+                Some(st) => st,
+                None => fstat(&ctx, self.cfg.semantics, fd, true)?,
+            };
+            let data = self.inode_for(&st);
+            if keeps_group {
+                let mode = libc::S_IFREG as u32 | (mode & !(umask & 0o777));
+                data.remember_owner(&mut st, ctx.uid, gid, mode);
+            } else {
+                data.remember_no_override(&mut st);
+            }
+            let entry = Entry {
+                inode: data.inode,
+                generation: 0,
+                attr: st,
+                attr_flags: 0,
+                attr_timeout: self.cfg.attr_timeout,
+                entry_timeout: self.cfg.entry_timeout,
+            };
+            (entry, data)
+        } else {
+            let entry = self.lookup(ctx, parent, name)?;
+            let node = self.inodes.read().unwrap().get(&entry.inode).cloned();
+            (entry, node.ok_or_else(ebadf)?)
+        };
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode: entry.inode,
+            node,
             file,
             dirstream: Mutex::new(DirStream::new()),
         };
@@ -1767,7 +2176,7 @@ impl FileSystem for PassthroughFs {
 
         // This is safe because write_from uses preadv64, so the underlying file descriptor
         // offset is not affected by this operation.
-        let f = data.file.read().unwrap();
+        let f = data.opened(self)?.read().unwrap();
         w.write_from(&f, size as usize, offset)
     }
 
@@ -1795,8 +2204,11 @@ impl FileSystem for PassthroughFs {
 
         // This is safe because read_to uses pwritev64, so the underlying file descriptor
         // offset is not affected by this operation.
-        let f = data.file.read().unwrap();
+        let f = data.opened(self)?.read().unwrap();
         let result = r.read_to(&f, size as usize, offset);
+        if result.is_ok() {
+            data.node.wrote(f.as_raw_fd());
+        }
 
         // If write succeeded and kill_priv is set, clear security.capability and suid/sgid
         if result.is_ok() && kill_priv {
@@ -1830,9 +2242,30 @@ impl FileSystem for PassthroughFs {
         &self,
         ctx: Context,
         inode: Inode,
-        _handle: Option<Handle>,
+        handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
-        self.do_getattr(&ctx, inode)
+        let open_file = handle.and_then(|handle| {
+            let handles = self.handles.read().unwrap();
+            handles.get(&handle).filter(|hd| hd.inode == inode).cloned()
+        });
+        // An open file answers for itself: no path to resolve, and it is still there after
+        // the Mac removed or replaced its name.
+        match open_file {
+            Some(data) => {
+                let fd = data.opened(self)?.read().unwrap().as_raw_fd();
+                let st = self.stat_with_owner(&ctx, inode, &InodeHandle::Fd(fd))?;
+                Ok((st, self.cfg.attr_timeout))
+            }
+            None => self.do_getattr(&ctx, inode),
+        }
+    }
+
+    fn attr_flags(&self, inode: Inode, attr: &bindings::stat64) -> u32 {
+        let node = self.inodes.read().unwrap().get(&inode).cloned();
+        match node {
+            Some(node) if node.holds_guest_write(attr) => fuse::ATTR_OWN_WRITE,
+            _ => 0,
+        }
     }
 
     fn setattr(
@@ -1854,11 +2287,17 @@ impl FileSystem for PassthroughFs {
                 .cloned()
                 .ok_or_else(ebadf)?;
 
-            let fd = hd.file.write().unwrap().as_raw_fd();
+            let fd = hd.opened(self)?.write().unwrap().as_raw_fd();
             InodeHandle::Fd(fd)
         } else {
             self.inode_to_handle(inode, true)?
         };
+
+        if valid.intersects(SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID) {
+            if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+                *data.entry_group.lock().unwrap() = None;
+            }
+        }
 
         if valid.contains(SetattrValid::MODE) {
             set_stat(
@@ -1888,8 +2327,13 @@ impl FileSystem for PassthroughFs {
             remove_security_capability(&ihandle);
             let st = istat(&ctx, self.cfg.semantics, &ihandle, false)?;
 
-            // Clear suid/sgid if UID or GID is being changed
-            let new_mode = clear_suid_sgid(st.st_mode as u32);
+            // Clear suid/sgid if UID or GID is being changed, as Linux does for everything
+            // but directories.
+            let new_mode = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                st.st_mode as u32
+            } else {
+                clear_suid_sgid(st.st_mode as u32)
+            };
             let new_mode = if new_mode != st.st_mode as u32 {
                 Some(new_mode)
             } else {
@@ -2068,6 +2512,8 @@ impl FileSystem for PassthroughFs {
 
         let res = unsafe { libc::renamex_np(old_cpath.as_ptr(), new_cpath.as_ptr(), mflags) };
         if res == 0 {
+            self.entries_changed(olddir);
+            self.entries_changed(newdir);
             // If the rename overwrote a tracked inode, hand its preserved fd to
             // the inode store so later ops resolve by fd, not the vanished path.
             // `store_unlinked_fd` takes ownership only when that inode is
@@ -2097,9 +2543,8 @@ impl FileSystem for PassthroughFs {
                 };
                 if fd > 0 {
                     if complete {
-                        if let Err(e) = set_stat(
+                        if let Err(e) = set_xattr_stat(
                             &ctx,
-                            self.cfg.semantics,
                             &InodeHandle::Fd(fd),
                             None,
                             None,
@@ -2163,6 +2608,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
+            self.entries_changed(newparent);
             self.lookup(ctx, newparent, newname)
         } else {
             Err(linux_error(io::Error::last_os_error()))
@@ -2182,6 +2628,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
         if res == 0 {
+            self.entries_changed(parent);
             let ihandle = InodeHandle::Path(c_path);
 
             // Set security context
@@ -2190,18 +2637,15 @@ impl FileSystem for PassthroughFs {
             };
 
             let mut entry = self.lookup(ctx, parent, name)?;
-            if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
+            let (gid, inherit) = match self.cfg.semantics {
+                PermissionSemantics::LinuxComplete => self.group_for_new_entry(&ctx, parent)?,
+                PermissionSemantics::LinuxSimplified => (ctx.gid, false),
+            };
+            if inherit && gid != ACCESSOR_ID {
                 let mode = libc::S_IFLNK | 0o777;
-                set_stat(
-                    &ctx,
-                    self.cfg.semantics,
-                    &ihandle,
-                    None,
-                    Some((ctx.uid, ctx.gid)),
-                    Some(mode as u32),
-                )?;
+                set_xattr_stat(&ctx, &ihandle, None, Some((ctx.uid, gid)), Some(mode as u32))?;
                 entry.attr.st_uid = ctx.uid;
-                entry.attr.st_gid = ctx.gid;
+                entry.attr.st_gid = gid;
                 entry.attr.st_mode = mode;
             }
             Ok(entry)
@@ -2233,39 +2677,6 @@ impl FileSystem for PassthroughFs {
         Ok(buf)
     }
 
-    fn flush(
-        &self,
-        _ctx: Context,
-        inode: Inode,
-        handle: Handle,
-        _lock_owner: u64,
-    ) -> io::Result<()> {
-        let data = self
-            .handles
-            .read()
-            .unwrap()
-            .get(&handle)
-            .filter(|hd| hd.inode == inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
-
-        // Since this method is called whenever an fd is closed in the client, we can emulate that
-        // behavior by doing the same thing (dup-ing the fd and then immediately closing it). Safe
-        // because this doesn't modify any memory and we check the return values.
-        unsafe {
-            let newfd = libc::dup(data.file.write().unwrap().as_raw_fd());
-            if newfd < 0 {
-                return Err(linux_error(io::Error::last_os_error()));
-            }
-
-            if libc::close(newfd) < 0 {
-                Err(linux_error(io::Error::last_os_error()))
-            } else {
-                Ok(())
-            }
-        }
-    }
-
     fn fsync(
         &self,
         _ctx: Context,
@@ -2282,7 +2693,7 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.opened(self)?.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::fsync(fd) };
@@ -2609,7 +3020,7 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.opened(self)?.write().unwrap().as_raw_fd();
 
         const SUPPORTED_FLAGS: i32 = bindings::LINUX_FALLOC_FL_ALLOCATE_RANGE
             | bindings::LINUX_FALLOC_FL_KEEP_SIZE
@@ -2715,7 +3126,7 @@ impl FileSystem for PassthroughFs {
             whence as i32
         };
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.opened(self)?.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::lseek(fd, offset as bindings::off64_t, mwhence as libc::c_int) };
@@ -2749,10 +3160,13 @@ impl FileSystem for PassthroughFs {
             libc::O_RDONLY
         };
 
-        let prot_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
-            libc::PROT_READ | libc::PROT_WRITE
+        // HVF maps no host memory that is not writable, so a range the guest only reads is a private
+        // mapping: its pages stay the file's clean pages in the Mac's cache unless written, which the guest
+        // does only after asking for a writable mapping of the range.
+        let share_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
+            libc::MAP_SHARED
         } else {
-            libc::PROT_READ
+            libc::MAP_PRIVATE
         };
 
         if (moffset + len) > shm_size {
@@ -2770,8 +3184,8 @@ impl FileSystem for PassthroughFs {
             libc::mmap(
                 null_mut(),
                 len as usize,
-                prot_flags,
-                libc::MAP_SHARED,
+                libc::PROT_READ | libc::PROT_WRITE,
+                share_flags,
                 fd,
                 foffset as libc::off_t,
             )

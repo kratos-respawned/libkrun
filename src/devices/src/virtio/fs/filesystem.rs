@@ -457,6 +457,11 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 
+    /// Flags (`fuse::ATTR_*`) to send with attributes just read for `inode`.
+    fn attr_flags(&self, _inode: Self::Inode, _attr: &bindings::stat64) -> u32 {
+        0
+    }
+
     /// Set attributes for a file / directory.
     ///
     /// If `handle` is not `None`, then it contains the handle previously returned by the
